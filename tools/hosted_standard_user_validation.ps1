@@ -58,6 +58,9 @@ $sessionRootLeaseError = $null
 $restrictedNamespaceLease = $null
 $restrictedNamespaceAclRestored = $false
 $restrictedNamespaceLeaseError = $null
+$dosDevicesNamespaceLease = $null
+$dosDevicesNamespaceAclRestored = $false
+$dosDevicesNamespaceLeaseError = $null
 $edgeTraceSource = 'Aruba2930FEdgeStop-' + [guid]::NewGuid().ToString('N')
 $edgeTraceRegistered = $false
 $edgeTraceError = $null
@@ -469,7 +472,8 @@ public static class ArubaDistributionFixtureLogon {
             relativeDirectory != "BaseNamedObjects" &&
             relativeDirectory != "BaseNamedObjects\\Restricted" &&
             relativeDirectory != "AppContainerNamedObjects" &&
-            relativeDirectory != "Windows\\WindowStations")
+            relativeDirectory != "Windows\\WindowStations" &&
+            relativeDirectory != "DosDevices")
             throw new ArgumentException("Unsupported session namespace directory");
         // The path is derived only from the verified current session and a fixed
         // allowlist. There is no caller-supplied path, Global fallback, or creation route.
@@ -704,6 +708,10 @@ public static class ArubaDistributionFixtureLogon {
         return new NamespaceLease(fixtureSid, "Windows\\WindowStations", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false);
     }
 
+    public static NamespaceLease OpenDosDevicesNamespaceLease(string fixtureSid) {
+        return new NamespaceLease(fixtureSid, "DosDevices", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false);
+    }
+
     public sealed class DesktopLease : IDisposable {
         private IntPtr station, desktop;
         private byte[] stationBefore, desktopBefore, stationApplied, desktopApplied;
@@ -816,14 +824,15 @@ public static class ArubaDistributionFixtureLogon {
                            string executable, string arguments, string directory,
                            DesktopLease gui, NamespaceLease space, NamespaceLease appContainerSpace,
                            NamespaceLease windowStationsSpace, NamespaceLease sessionRootSpace,
-                           NamespaceLease restrictedSpace,
+                           NamespaceLease restrictedSpace, NamespaceLease dosDevicesSpace,
                            string fixtureSid, ChildLaunchEvidence evidence, uint timeout) {
         if (gui == null || space == null || appContainerSpace == null || windowStationsSpace == null ||
             evidence == null || CurrentInteractiveSession() != space.SessionId ||
             appContainerSpace.SessionId != space.SessionId ||
             windowStationsSpace.SessionId != space.SessionId ||
             (sessionRootSpace != null && sessionRootSpace.SessionId != space.SessionId) ||
-            (restrictedSpace != null && restrictedSpace.SessionId != space.SessionId))
+            (restrictedSpace != null && restrictedSpace.SessionId != space.SessionId) ||
+            (dosDevicesSpace != null && dosDevicesSpace.SessionId != space.SessionId))
             throw new InvalidOperationException("Active fixture object leases are required before logon");
         var startup = new StartupInfo();
         startup.cb = (uint)Marshal.SizeOf(typeof(StartupInfo));
@@ -849,6 +858,9 @@ public static class ArubaDistributionFixtureLogon {
             SecurityIdentifier logonSid = ChildLogonSid(info, fixtureSid, space.SessionId, evidence);
             if (sessionRootSpace != null && sessionRootSpace.Granted) {
                 sessionRootSpace.AddLogonSid(logonSid);
+            }
+            if (dosDevicesSpace != null && dosDevicesSpace.Granted) {
+                dosDevicesSpace.AddLogonSid(logonSid);
             }
             space.AddLogonSid(logonSid);
             evidence.NamespaceLogonAccessGranted = true;
@@ -953,6 +965,16 @@ public static class ArubaDistributionFixtureLogon {
         }
     }
     try {
+        $dosDevicesNamespaceLease = [ArubaDistributionFixtureLogon]::OpenDosDevicesNamespaceLease($sid)
+        $dosDevicesNamespaceLease.Apply()
+    } catch {
+        $dosDevicesNamespaceLeaseError = $_.Exception.GetType().Name + ':' + $_.Exception.Message
+        if ($null -ne $dosDevicesNamespaceLease) {
+            try { $dosDevicesNamespaceLease.Dispose() } catch { }
+            $dosDevicesNamespaceLease = $null
+        }
+    }
+    try {
         Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName = 'msedge.exe'" `
             -SourceIdentifier $edgeTraceSource -ErrorAction Stop | Out-Null
         $edgeTraceRegistered = $true
@@ -980,7 +1002,7 @@ public static class ArubaDistributionFixtureLogon {
     $childLaunches += $mainLaunch
     $exitCode = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
         $python, $commandArguments, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
-        $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $sid, $mainLaunch, [uint32]($TimeoutSeconds * 1000))
+        $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $sid, $mainLaunch, [uint32]($TimeoutSeconds * 1000))
     if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) {
         throw "No standard-user lifecycle evidence was produced (exit $exitCode)"
     }
@@ -1083,7 +1105,7 @@ public static class ArubaDistributionFixtureLogon {
                 $childLaunches += $diagnosticLaunch
                 $diagnosticExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
                     $python, $diagnosticCommand, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
-                    $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $sid, $diagnosticLaunch, 90000)
+                    $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $sid, $diagnosticLaunch, 90000)
                 if (Test-Path -LiteralPath $diagnosticReceipt -PathType Leaf) {
                     $hostDiagnostics = Get-Content -LiteralPath $diagnosticReceipt -Raw -Encoding utf8 |
                         ConvertFrom-Json -AsHashtable
@@ -1135,6 +1157,15 @@ public static class ArubaDistributionFixtureLogon {
                 }
             }
         } catch { $processInspectionFailed = $true }
+    }
+    if ($null -ne $dosDevicesNamespaceLease) {
+        try {
+            $dosDevicesNamespaceLease.Dispose()
+            $dosDevicesNamespaceAclRestored = $dosDevicesNamespaceLease.Restored
+            if (!$dosDevicesNamespaceAclRestored) { throw 'Original DosDevices namespace DACL restoration was not verified.' }
+        } catch {
+            $hostFailure = (($hostFailure, $_.Exception.Message) | Where-Object { $_ }) -join '; '
+        }
     }
     if ($null -ne $restrictedNamespaceLease) {
         try {
@@ -1282,6 +1313,11 @@ public static class ArubaDistributionFixtureLogon {
                             restricted_original_dacl_summary=@(if ($restrictedNamespaceLease) { $restrictedNamespaceLease.OriginalDaclSummary });
                             restricted_namespace_lease_error=$restrictedNamespaceLeaseError;
                             original_restricted_namespace_dacl_restored=$restrictedNamespaceAclRestored;
+                            dosdevices_namespace_directory=$(if ($dosDevicesNamespaceLease) { $dosDevicesNamespaceLease.DirectoryName } else { $null });
+                            dosdevices_namespace_access_granted=($null -ne $dosDevicesNamespaceLease -and $dosDevicesNamespaceLease.Granted);
+                            dosdevices_original_dacl_summary=@(if ($dosDevicesNamespaceLease) { $dosDevicesNamespaceLease.OriginalDaclSummary });
+                            dosdevices_namespace_lease_error=$dosDevicesNamespaceLeaseError;
+                            original_dosdevices_namespace_dacl_restored=$dosDevicesNamespaceAclRestored;
                             host_lowbox_probe=$hostLowBoxProbe;
                             edge_process_stop_trace_registered=$edgeTraceRegistered;
                             edge_process_stop_trace_error=$edgeTraceError;
