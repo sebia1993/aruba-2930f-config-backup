@@ -433,12 +433,29 @@ public static class ArubaDistributionFixtureLogon {
         public bool Granted { get; private set; }
         public bool Restored { get; private set; }
         public string[] GrantedLogonSids { get { return logonSids.ToArray(); } }
-        // Query, traverse, object creation and subdirectory creation are the
-        // four directory-specific bits. Win32 namespace helpers may request
-        // them together before opening an individual named object. This is
-        // not DIRECTORY_ALL_ACCESS: no standard rights or ACE inheritance.
-        // Same-token native 0x7/0xF probes and the Win32 cycle must both pass.
-        public const int AccessMask = 0x0000000F;
+        public string[] OriginalLogonAceMasks { get; private set; }
+        // READ_CONTROL plus query, traverse, object creation and subdirectory
+        // creation (GENERIC_READ | GENERIC_WRITE for an Object Manager directory).
+        // kernelbase!BasepCreateLowBoxObjectDirectories (CreateAppContainerToken)
+        // opens session directories with GENERIC_READ/READ_CONTROL. This is not
+        // DIRECTORY_ALL_ACCESS: no DELETE, WRITE_DAC, WRITE_OWNER or inheritance.
+        public const int AccessMask = 0x0002000F;
+
+        private static string[] ExtractLogonAceMasks(byte[] descriptor) {
+            var masks = new List<string>();
+            RawAcl acl = new RawSecurityDescriptor(descriptor, 0).DiscretionaryAcl;
+            if (acl != null) {
+                for (int index = 0; index < acl.Count; index++) {
+                    var ace = acl[index] as CommonAce;
+                    if (ace != null && ace.AceQualifier == AceQualifier.AccessAllowed &&
+                        ace.SecurityIdentifier != null &&
+                        ace.SecurityIdentifier.Value.StartsWith("S-1-5-5-", StringComparison.Ordinal)) {
+                        masks.Add(String.Format(CultureInfo.InvariantCulture, "0x{0:X8}", unchecked((uint)ace.AccessMask)));
+                    }
+                }
+            }
+            return masks.ToArray();
+        }
 
         internal NamespaceLease(string sid, string relativeDirectory) {
             fixtureSid = new SecurityIdentifier(sid);
@@ -448,6 +465,7 @@ public static class ArubaDistributionFixtureLogon {
             try {
                 original = ReadNamespaceDacl(directory);
                 NativeDaclBytes(original); // Refuse a missing or unrestricted NULL DACL.
+                OriginalLogonAceMasks = ExtractLogonAceMasks(original);
                 Restored = true; // No mutation until Apply, after the caller owns this lease.
             } catch {
                 CloseHandle(directory);
@@ -1003,17 +1021,20 @@ public static class ArubaDistributionFixtureLogon {
                             original_gui_dacls_restored=$desktopAclRestored;
                             namespace_session_id=$(if ($namespaceLease) { $namespaceLease.SessionId } else { $null });
                             namespace_directory=$(if ($namespaceLease) { $namespaceLease.DirectoryName } else { $null });
-                            namespace_access_mask='0x0000000F';
+                            namespace_access_mask='0x0002000F';
                             scoped_namespace_access_granted=($null -ne $namespaceLease -and $namespaceLease.Granted);
                             namespace_logon_sids=@(if ($namespaceLease) { $namespaceLease.GrantedLogonSids });
+                            namespace_original_logon_ace_masks=@(if ($namespaceLease) { $namespaceLease.OriginalLogonAceMasks });
                             original_namespace_dacl_restored=$namespaceAclRestored;
                             appcontainer_namespace_directory=$(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.DirectoryName } else { $null });
                             appcontainer_namespace_access_granted=($null -ne $appContainerNamespaceLease -and $appContainerNamespaceLease.Granted);
                             appcontainer_namespace_logon_sids=@(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.GrantedLogonSids });
+                            appcontainer_original_logon_ace_masks=@(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.OriginalLogonAceMasks });
                             original_appcontainer_namespace_dacl_restored=$appContainerNamespaceAclRestored;
                             windowstations_namespace_directory=$(if ($windowStationsNamespaceLease) { $windowStationsNamespaceLease.DirectoryName } else { $null });
                             windowstations_namespace_access_granted=($null -ne $windowStationsNamespaceLease -and $windowStationsNamespaceLease.Granted);
                             windowstations_namespace_logon_sids=@(if ($windowStationsNamespaceLease) { $windowStationsNamespaceLease.GrantedLogonSids });
+                            windowstations_original_logon_ace_masks=@(if ($windowStationsNamespaceLease) { $windowStationsNamespaceLease.OriginalLogonAceMasks });
                             original_windowstations_namespace_dacl_restored=$windowStationsNamespaceAclRestored;
                             edge_process_stop_trace_registered=$edgeTraceRegistered;
                             edge_process_stop_trace_error=$edgeTraceError;

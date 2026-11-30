@@ -256,9 +256,10 @@ Windows Server 2025 기반 CI는 실제 Windows 11 클라이언트 시험을 대
 `\Sessions\<현재 세션>\BaseNamedObjects`,
 `\Sessions\<현재 세션>\AppContainerNamedObjects`(Edge 렌더러 AppContainer 지원),
 `\Sessions\<현재 세션>\Windows\WindowStations`(Edge 샌드박스 대체 WindowStation 생성 지원)만
-사용하며 조회·탐색·객체 및 하위 디렉터리 생성의 네 가지 디렉터리 권한 `0xF`만
-부여한다. 이는 보안 변경·소유권 변경·삭제 권한을 포함하는 `DIRECTORY_ALL_ACCESS`가
-아니다. 전체 시스템 이름 공간이나 제품 잠금 객체의 ACL은 변경하지 않고 관리자 권한
+사용하며 `READ_CONTROL`과 조회·탐색·객체 및 하위 디렉터리 생성 권한 `0x0002000F`
+(`GENERIC_READ | GENERIC_WRITE`)만 부여한다. 이는 `DELETE`·`WRITE_DAC`·`WRITE_OWNER`를
+포함하는 `DIRECTORY_ALL_ACCESS`(`0x000F000F`)가 아니며 `CreateAppContainerToken`의 LowBox
+이름 공간 준비에 필요한 최소 범위다. 전체 시스템 이름 공간이나 제품 잠금 객체의 ACL은 변경하지 않고 관리자 권한
 토큰으로 앱을 실행하지 않는다. 같은 시험 토큰에서 임의 이름의 mutex
 생성·열기·닫기·소멸과 기존 제품 mutex 부재를 먼저 확인한다. 준비 실패나 원래
 GUI/이름 공간 DACL의 복원 검증 실패는 배포 검증 실패다. 이 처리는 CI 시험 환경에만
