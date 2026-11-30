@@ -1089,6 +1089,233 @@ class Windows:
                 self.kernel.CloseHandle(restricted)
             self.kernel.CloseHandle(token)
 
+    def lowbox_probe(self, session):
+        """Read-only diagnostic probing session dirs and synthetic CreateAppContainerToken."""
+        if not 0 < session < 0xFFFFFFFF:
+            raise RuntimeError("LowBox probe requires the expected nonzero session")
+
+        class UnicodeString(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_uint16),
+                ("maximum_length", ctypes.c_uint16),
+                ("buffer", ctypes.c_void_p),
+            ]
+
+        class ObjectAttributes(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_uint32),
+                ("root_directory", wintypes.HANDLE),
+                ("object_name", ctypes.POINTER(UnicodeString)),
+                ("attributes", ctypes.c_uint32),
+                ("security_descriptor", ctypes.c_void_p),
+                ("security_quality_of_service", ctypes.c_void_p),
+            ]
+
+        class ObjectDirectoryInformation(ctypes.Structure):
+            _fields_ = [
+                ("name", UnicodeString),
+                ("type_name", UnicodeString),
+            ]
+
+        class SidAttributes(ctypes.Structure):
+            _fields_ = [("sid", ctypes.c_void_p), ("attributes", wintypes.DWORD)]
+
+        class SecurityCapabilities(ctypes.Structure):
+            _fields_ = [
+                ("app_container_sid", ctypes.c_void_p),
+                ("capabilities", ctypes.c_void_p),
+                ("capability_count", wintypes.DWORD),
+                ("reserved", wintypes.DWORD),
+            ]
+
+        native = ctypes.WinDLL("ntdll", use_last_error=True)
+        native.NtOpenDirectoryObject.argtypes = [
+            ctypes.POINTER(wintypes.HANDLE),
+            ctypes.c_uint32,
+            ctypes.POINTER(ObjectAttributes),
+        ]
+        native.NtOpenDirectoryObject.restype = ctypes.c_int32
+        native.NtQueryDirectoryObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            wintypes.BOOLEAN,
+            wintypes.BOOLEAN,
+            ctypes.POINTER(wintypes.ULONG),
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        native.NtQueryDirectoryObject.restype = ctypes.c_int32
+        native.RtlNtStatusToDosError.argtypes = [ctypes.c_int32]
+        native.RtlNtStatusToDosError.restype = ctypes.c_uint32
+
+        self.advapi.ConvertStringSidToSidW.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        self.advapi.ConvertStringSidToSidW.restype = wintypes.BOOL
+        self.advapi.CreateRestrictedToken.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(SidAttributes),
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        self.advapi.CreateRestrictedToken.restype = wintypes.BOOL
+
+        kernelbase = ctypes.WinDLL("kernelbase", use_last_error=True)
+        kernelbase.CreateAppContainerToken.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(SecurityCapabilities),
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        kernelbase.CreateAppContainerToken.restype = wintypes.BOOL
+
+        def open_dir(path, mask, *, root=None):
+            text = ctypes.create_unicode_buffer(path)
+            length = len(path.encode("utf-16-le"))
+            name = UnicodeString(length, length + 2, ctypes.cast(text, ctypes.c_void_p))
+            attrs = ObjectAttributes()
+            attrs.length = ctypes.sizeof(attrs)
+            attrs.root_directory = root or 0
+            attrs.object_name = ctypes.pointer(name)
+            handle = wintypes.HANDLE()
+            status = native.NtOpenDirectoryObject(ctypes.byref(handle), mask, ctypes.byref(attrs))
+            return status, handle
+
+        directories = {}
+        ac_occupancy = {"queried": False, "total": 0, "openable": 0, "denied": 0, "other": 0}
+        for label, path, mask in (
+            ("session_root", f"\\Sessions\\{session}", 0x00020003),
+            ("base_named_objects", f"\\Sessions\\{session}\\BaseNamedObjects", 0x0002000F),
+            (
+                "appcontainer_named_objects",
+                f"\\Sessions\\{session}\\AppContainerNamedObjects",
+                0x0002000F,
+            ),
+        ):
+            status, handle = open_dir(path, mask)
+            try:
+                directories[label] = {
+                    "ntstatus_hex": f"0x{status & 0xFFFFFFFF:08X}",
+                    "winerror": int(native.RtlNtStatusToDosError(status)),
+                    "opened": status == 0 and bool(handle),
+                }
+                if label == "appcontainer_named_objects" and status == 0 and handle:
+                    ac_occupancy["queried"] = True
+                    context = wintypes.ULONG(0)
+                    returned = wintypes.ULONG(0)
+                    buf = ctypes.create_string_buffer(1024)
+                    for idx in range(64):
+                        qstatus = native.NtQueryDirectoryObject(
+                            handle,
+                            buf,
+                            len(buf),
+                            True,
+                            idx == 0,
+                            ctypes.byref(context),
+                            ctypes.byref(returned),
+                        )
+                        if qstatus != 0:
+                            ac_occupancy["end_ntstatus_hex"] = f"0x{qstatus & 0xFFFFFFFF:08X}"
+                            break
+                        info = ObjectDirectoryInformation.from_buffer(buf)
+                        if not info.name.buffer or info.name.length == 0:
+                            break
+                        ac_occupancy["total"] += 1
+                        child_attrs = ObjectAttributes()
+                        child_attrs.length = ctypes.sizeof(child_attrs)
+                        child_attrs.root_directory = handle
+                        child_attrs.object_name = ctypes.pointer(info.name)
+                        child_handle = wintypes.HANDLE()
+                        cstatus = native.NtOpenDirectoryObject(
+                            ctypes.byref(child_handle), 0x00020001, ctypes.byref(child_attrs)
+                        )
+                        try:
+                            if cstatus == 0 and child_handle:
+                                ac_occupancy["openable"] += 1
+                            elif (cstatus & 0xFFFFFFFF) == 0xC0000022:
+                                ac_occupancy["denied"] += 1
+                            else:
+                                ac_occupancy["other"] += 1
+                        finally:
+                            if child_handle:
+                                self.kernel.CloseHandle(child_handle)
+            finally:
+                if handle:
+                    self.kernel.CloseHandle(handle)
+
+        pkg_sid = ctypes.c_void_p()
+        null_sid = ctypes.c_void_p()
+        token = wintypes.HANDLE()
+        restricted = wintypes.HANDLE()
+        token_results = {}
+        try:
+            if not self.advapi.ConvertStringSidToSidW(
+                "S-1-15-2-1-2-3-4-5-6-7", ctypes.byref(pkg_sid)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not self.advapi.ConvertStringSidToSidW("S-1-0-0", ctypes.byref(null_sid)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            caps = SecurityCapabilities(pkg_sid, None, 0, 0)
+
+            def try_lowbox(label, base_token):
+                out_token = wintypes.HANDLE()
+                ctypes.set_last_error(0)
+                ok = bool(
+                    kernelbase.CreateAppContainerToken(
+                        base_token, ctypes.byref(caps), ctypes.byref(out_token)
+                    )
+                )
+                err = 0 if ok else int(ctypes.get_last_error())
+                if out_token:
+                    self.kernel.CloseHandle(out_token)
+                token_results[label] = {"ok": ok, "winerror": err}
+
+            try_lowbox("null_token", None)
+            if self.advapi.OpenProcessToken(
+                self.kernel.GetCurrentProcess(), 0x000F01FF, ctypes.byref(token)
+            ):
+                try_lowbox("normal_primary", token)
+                restrict_one = SidAttributes(null_sid, 0)
+                if self.advapi.CreateRestrictedToken(
+                    token,
+                    0x1,  # DISABLE_MAX_PRIVILEGE
+                    0,
+                    None,
+                    0,
+                    None,
+                    1,
+                    ctypes.byref(restrict_one),
+                    ctypes.byref(restricted),
+                ):
+                    try_lowbox("lockdown_restricted", restricted)
+                else:
+                    token_results["lockdown_restricted"] = {
+                        "ok": False,
+                        "create_restricted_winerror": int(ctypes.get_last_error()),
+                    }
+            else:
+                token_results["open_process_token_winerror"] = int(ctypes.get_last_error())
+        finally:
+            if restricted:
+                self.kernel.CloseHandle(restricted)
+            if token:
+                self.kernel.CloseHandle(token)
+            if null_sid:
+                self.kernel.LocalFree(null_sid)
+            if pkg_sid:
+                self.kernel.LocalFree(pkg_sid)
+
+        return {
+            "directories": directories,
+            "appcontainer_named_objects_occupancy": ac_occupancy,
+            "create_appcontainer_token": token_results,
+        }
+
     def probe_local_mutex(self, name, record_step):
         if not re.fullmatch(r"Local\\Aruba2930F\.FixtureProbe\.[0-9a-f]{32}", name):
             raise RuntimeError("Namespace probe requires a fresh fixture-only Local mutex name")
@@ -1595,6 +1822,19 @@ class Trial:
                 observation["helper_stopped_on_timeout"] = True
             # This optional helper never impersonates the parent. A failed
             # diagnosis must not suppress the unchanged actual EXE trial.
+        finally:
+            atomic_json(self.args.output, self.record)
+
+    def lowbox_diagnostics(self):
+        observation = {"complete": False}
+        self.record["lowbox_probe"] = observation
+        atomic_json(self.args.output, self.record)
+        try:
+            observation.update(self.win.lowbox_probe(self.args.expected_session))
+            observation["complete"] = True
+        except Exception as error:
+            observation["error_type"] = type(error).__name__
+            observation["error"] = diagnostic_error(error)
         finally:
             atomic_json(self.args.output, self.record)
 
@@ -2200,6 +2440,7 @@ class Trial:
         self.record["installer_sha256"] = artifacts["installer"]["sha256"]
         self.namespace_preflight()
         self.restricted_namespace_diagnostics()
+        self.lowbox_diagnostics()
         self.ready_for_cleanup = True
 
         self.progress("first_plain_install_and_automatic_launch")
