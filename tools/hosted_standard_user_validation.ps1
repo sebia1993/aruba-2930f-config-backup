@@ -48,6 +48,7 @@ $desktopLease = $null
 $desktopAclRestored = $false
 $namespaceLease = $null
 $namespaceAclRestored = $false
+$childLaunches = @()
 $expectedHashes = @{
     installer = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
     previous = (Get-FileHash -LiteralPath $previousPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -60,6 +61,7 @@ $expectedHashes = @{
 try {
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -81,6 +83,16 @@ public static class ArubaDistributionFixtureLogon {
     private struct ProcessInfo {
         public IntPtr process, thread;
         public uint pid, tid;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SidAndAttributes {
+        public IntPtr sid;
+        public uint attributes;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenGroupsOne {
+        public uint count;
+        public SidAndAttributes group;
     }
     [StructLayout(LayoutKind.Sequential)]
     private struct UnicodeString {
@@ -105,6 +117,14 @@ public static class ArubaDistributionFixtureLogon {
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr thread);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(IntPtr token, int information, IntPtr buffer, uint length, out uint needed);
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TerminateProcess(IntPtr process, uint code);
@@ -207,8 +227,82 @@ public static class ArubaDistributionFixtureLogon {
         return updated;
     }
 
-    private static void Grant(IntPtr handle, byte[] original, SecurityIdentifier sid, int access) {
-        WriteDacl(handle, WithFixtureAce(original, sid, access));
+    private static IntPtr ReadTokenInformation(IntPtr token, int information, out uint length) {
+        GetTokenInformation(token, information, IntPtr.Zero, 0, out length);
+        if (length < 4 || length > 16384) throw new InvalidOperationException("Invalid child token information size");
+        IntPtr buffer = Marshal.AllocHGlobal((int)length);
+        try {
+            if (!GetTokenInformation(token, information, buffer, length, out length))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot inspect suspended child token");
+            return buffer;
+        } catch { Marshal.FreeHGlobal(buffer); throw; }
+    }
+
+    private static uint TokenDword(IntPtr token, int information) {
+        uint length;
+        IntPtr buffer = ReadTokenInformation(token, information, out length);
+        try {
+            if (length != 4) throw new InvalidOperationException("Unexpected child token DWORD size");
+            return unchecked((uint)Marshal.ReadInt32(buffer));
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    public sealed class ChildLaunchEvidence {
+        public string Purpose { get; private set; }
+        public uint ProcessId { get; internal set; }
+        public bool StartedSuspended { get; internal set; }
+        public bool TokenUserMatches { get; internal set; }
+        public bool StandardToken { get; internal set; }
+        public bool SessionMatches { get; internal set; }
+        public string LogonSid { get; internal set; }
+        public bool NamespaceLogonAccessGranted { get; internal set; }
+        public bool GuiLogonAccessGranted { get; internal set; }
+        public uint ResumePreviousCount { get; internal set; }
+        public bool Resumed { get; internal set; }
+        public bool Exited { get; internal set; }
+        public bool SuspendedChildCleanupAttempted { get; internal set; }
+        public ChildLaunchEvidence(string purpose) {
+            if (purpose != "lifecycle" && purpose != "failure_diagnostics")
+                throw new ArgumentException("Unexpected fixture child purpose");
+            Purpose = purpose;
+        }
+    }
+
+    private static SecurityIdentifier ChildLogonSid(ProcessInfo info, string fixtureSid,
+                                                     uint session, ChildLaunchEvidence evidence) {
+        IntPtr token;
+        if (!OpenProcessToken(info.process, 8, out token)) // TOKEN_QUERY only, using our returned handle.
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot query suspended fixture child token");
+        try {
+            uint length;
+            IntPtr user = ReadTokenInformation(token, 1, out length); // TokenUser.
+            try {
+                if (length < (uint)Marshal.SizeOf(typeof(SidAndAttributes)))
+                    throw new InvalidOperationException("Invalid suspended child user SID");
+                evidence.TokenUserMatches = new SecurityIdentifier(Marshal.ReadIntPtr(user)).Equals(new SecurityIdentifier(fixtureSid));
+            } finally { Marshal.FreeHGlobal(user); }
+            evidence.StandardToken = TokenDword(token, 20) == 0; // TokenElevation.
+            uint processSession;
+            if (!ProcessIdToSessionId(info.pid, out processSession))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot query suspended child session");
+            evidence.SessionMatches = session > 0 && session != UInt32.MaxValue &&
+                TokenDword(token, 12) == session && processSession == session;
+            if (!evidence.TokenUserMatches || !evidence.StandardToken || !evidence.SessionMatches)
+                throw new InvalidOperationException("Suspended child identity is not the standard fixture account in the leased session");
+            IntPtr groups = ReadTokenInformation(token, 28, out length); // TokenLogonSid.
+            try {
+                if (length < (uint)Marshal.SizeOf(typeof(TokenGroupsOne)))
+                    throw new InvalidOperationException("Invalid suspended child logon SID buffer");
+                var value = (TokenGroupsOne)Marshal.PtrToStructure(groups, typeof(TokenGroupsOne));
+                if (value.count != 1 || (value.group.attributes & 0xC0000000) != 0xC0000000)
+                    throw new InvalidOperationException("Expected exactly one child logon-session SID");
+                var sid = new SecurityIdentifier(value.group.sid);
+                if (!System.Text.RegularExpressions.Regex.IsMatch(sid.Value, @"^S-1-5-5-[0-9]+-[0-9]+$"))
+                    throw new InvalidOperationException("Unexpected child logon-session SID shape");
+                evidence.LogonSid = sid.Value;
+                return sid;
+            } finally { Marshal.FreeHGlobal(groups); }
+        } finally { CloseHandle(token); }
     }
 
     private static uint CurrentInteractiveSession() {
@@ -310,13 +404,15 @@ public static class ArubaDistributionFixtureLogon {
 
     public sealed class NamespaceLease : IDisposable {
         private IntPtr directory;
-        private byte[] original;
+        private byte[] original, applied;
         private SecurityIdentifier fixtureSid;
+        private readonly List<string> logonSids = new List<string>();
         private bool changed;
         public uint SessionId { get; private set; }
         public string DirectoryName { get; private set; }
         public bool Granted { get; private set; }
         public bool Restored { get; private set; }
+        public string[] GrantedLogonSids { get { return logonSids.ToArray(); } }
         // Query, traverse, object creation and subdirectory creation are the
         // four directory-specific bits. Win32 namespace helpers may request
         // them together before opening an individual named object. This is
@@ -348,7 +444,19 @@ public static class ArubaDistributionFixtureLogon {
             Restored = false;
             WriteNamespaceDacl(directory, updated);
             VerifyNamespaceDacl(directory, updated);
+            applied = updated;
             Granted = true;
+        }
+
+        internal void AddLogonSid(SecurityIdentifier sid) {
+            if (!Granted || directory == IntPtr.Zero) throw new InvalidOperationException("Namespace lease is not active");
+            if (logonSids.Contains(sid.Value)) return;
+            VerifyNamespaceDacl(directory, applied);
+            byte[] updated = WithFixtureAce(applied, sid, AccessMask);
+            WriteNamespaceDacl(directory, updated);
+            VerifyNamespaceDacl(directory, updated);
+            applied = updated;
+            logonSids.Add(sid.Value);
         }
 
         public void Dispose() {
@@ -371,11 +479,13 @@ public static class ArubaDistributionFixtureLogon {
 
     public sealed class DesktopLease : IDisposable {
         private IntPtr station, desktop;
-        private byte[] stationBefore, desktopBefore;
+        private byte[] stationBefore, desktopBefore, stationApplied, desktopApplied;
+        private readonly List<string> logonSids = new List<string>();
         private bool stationChanged, desktopChanged;
         public string DesktopName { get; private set; }
         public bool StationRestored { get; private set; }
         public bool DesktopRestored { get; private set; }
+        public string[] GrantedLogonSids { get { return logonSids.ToArray(); } }
         // Normal interactive-object rights for this disposable SID only.
         // Chromium clones these DACLs when creating its restricted sandbox
         // station/desktop and needs CREATEDESKTOP, WRITE_DAC and WRITE_OWNER
@@ -397,24 +507,49 @@ public static class ArubaDistributionFixtureLogon {
                 if (desktop == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot open fixture desktop DACL");
                 stationBefore = ReadDacl(station);
                 desktopBefore = ReadDacl(desktop);
-                AclBytes(stationBefore);
-                AclBytes(desktopBefore);
-                Grant(station, stationBefore, sid, StationAccessMask);
+                NativeDaclBytes(stationBefore);
+                NativeDaclBytes(desktopBefore);
+                stationApplied = WithFixtureAce(stationBefore, sid, StationAccessMask);
                 stationChanged = true;
-                Grant(desktop, desktopBefore, sid, DesktopAccessMask);
+                WriteDacl(station, stationApplied);
+                VerifyDacl(station, stationApplied);
+                desktopApplied = WithFixtureAce(desktopBefore, sid, DesktopAccessMask);
                 desktopChanged = true;
+                WriteDacl(desktop, desktopApplied);
+                VerifyDacl(desktop, desktopApplied);
             } catch {
                 Dispose();
                 throw;
             }
         }
 
-        private static void Restore(IntPtr handle, byte[] original) {
-            WriteDacl(handle, original);
-            byte[] expected = AclBytes(original), actual = AclBytes(ReadDacl(handle));
+        private static void VerifyDacl(IntPtr handle, byte[] descriptor) {
+            byte[] expected = NativeDaclBytes(descriptor), actual = NativeDaclBytes(ReadDacl(handle));
             if (expected.Length != actual.Length) throw new InvalidOperationException("Restored GUI DACL size differs");
             for (int index = 0; index < expected.Length; index++)
                 if (expected[index] != actual[index]) throw new InvalidOperationException("Restored GUI DACL differs");
+        }
+
+        private static void Restore(IntPtr handle, byte[] original) {
+            WriteDacl(handle, original);
+            VerifyDacl(handle, original);
+        }
+
+        internal void AddLogonSid(SecurityIdentifier sid) {
+            if (!stationChanged || !desktopChanged || station == IntPtr.Zero || desktop == IntPtr.Zero)
+                throw new InvalidOperationException("GUI lease is not active");
+            if (logonSids.Contains(sid.Value)) return;
+            VerifyDacl(station, stationApplied);
+            VerifyDacl(desktop, desktopApplied);
+            byte[] nextStation = WithFixtureAce(stationApplied, sid, StationAccessMask);
+            byte[] nextDesktop = WithFixtureAce(desktopApplied, sid, DesktopAccessMask);
+            WriteDacl(station, nextStation);
+            VerifyDacl(station, nextStation);
+            WriteDacl(desktop, nextDesktop);
+            VerifyDacl(desktop, nextDesktop);
+            stationApplied = nextStation;
+            desktopApplied = nextDesktop;
+            logonSids.Add(sid.Value);
         }
 
         public void Dispose() {
@@ -438,39 +573,84 @@ public static class ArubaDistributionFixtureLogon {
 
     public static DesktopLease GrantDesktop(string fixtureSid) { return new DesktopLease(fixtureSid); }
 
+    private static void StopOrchestrator(ProcessInfo info, ChildLaunchEvidence evidence) {
+        if (WaitForSingleObject(info.process, 0) != 0) {
+            bool stopped = TerminateProcess(info.process, 1);
+            int error = Marshal.GetLastWin32Error();
+            if (!stopped && WaitForSingleObject(info.process, 0) != 0)
+                throw new Win32Exception(error, "Cannot stop owned fixture orchestrator");
+            if (WaitForSingleObject(info.process, 10000) != 0)
+                throw new TimeoutException("Owned fixture orchestrator cleanup could not be confirmed");
+        }
+        evidence.Exited = true;
+    }
+
     public static uint Run(string user, string domain, SecureString password,
-                           string executable, string arguments, string directory, string desktop, uint timeout) {
+                           string executable, string arguments, string directory,
+                           DesktopLease gui, NamespaceLease space, string fixtureSid,
+                           ChildLaunchEvidence evidence, uint timeout) {
+        if (gui == null || space == null || evidence == null ||
+            CurrentInteractiveSession() != space.SessionId)
+            throw new InvalidOperationException("Active fixture object leases are required before logon");
         var startup = new StartupInfo();
         startup.cb = (uint)Marshal.SizeOf(typeof(StartupInfo));
-        startup.desktop = desktop;
+        startup.desktop = gui.DesktopName;
         var command = new StringBuilder("\"" + executable + "\" " + arguments);
-        ProcessInfo info;
-        IntPtr clear = Marshal.SecureStringToGlobalAllocUnicode(password);
+        ProcessInfo info = new ProcessInfo();
+        bool created = false;
         try {
-            if (!CreateProcessWithLogonW(user, domain, clear, 1, executable, command, 0,
-                                         IntPtr.Zero, directory, ref startup, out info))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Disposable fixture logon failed");
-        } finally {
-            Marshal.ZeroFreeGlobalAllocUnicode(clear);
-        }
-        CloseHandle(info.thread);
-        try {
+            IntPtr clear = Marshal.SecureStringToGlobalAllocUnicode(password);
+            try {
+                if (!CreateProcessWithLogonW(user, domain, clear, 1, executable, command, 4, // CREATE_SUSPENDED.
+                                             IntPtr.Zero, directory, ref startup, out info))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Disposable fixture logon failed");
+                created = true;
+                evidence.ProcessId = info.pid;
+                evidence.StartedSuspended = true;
+            } finally { Marshal.ZeroFreeGlobalAllocUnicode(clear); }
+
+            // Query the token of this exact suspended child, never a second
+            // logon token. Its account, elevation and both session IDs must match.
+            SecurityIdentifier logonSid = ChildLogonSid(info, fixtureSid, space.SessionId, evidence);
+            space.AddLogonSid(logonSid);
+            evidence.NamespaceLogonAccessGranted = true;
+            // Microsoft recommends the actual client logon SID on interactive
+            // GUI objects; Chromium copies these DACLs into sandbox GUI objects.
+            gui.AddLogonSid(logonSid);
+            evidence.GuiLogonAccessGranted = true;
+            evidence.ResumePreviousCount = ResumeThread(info.thread);
+            if (evidence.ResumePreviousCount != 1)
+                throw new InvalidOperationException("Fixture child did not have exactly one initial suspension");
+            evidence.Resumed = true;
             uint waited = WaitForSingleObject(info.process, timeout);
             if (waited == 0x102) {
                 // This is only the test orchestrator we created. Never terminate
                 // the product server, its browser or a running installer.
-                TerminateProcess(info.process, 1);
-                WaitForSingleObject(info.process, 10000);
+                StopOrchestrator(info, evidence);
                 throw new TimeoutException("Standard-user fixture exceeded its deadline; application processes were not terminated");
             }
-            if (waited != 0)
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Fixture wait failed");
+            if (waited != 0) {
+                int error = Marshal.GetLastWin32Error();
+                StopOrchestrator(info, evidence);
+                throw new Win32Exception(error, "Fixture wait failed");
+            }
+            evidence.Exited = true;
             uint code;
             if (!GetExitCodeProcess(info.process, out code))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Fixture exit code unavailable");
             return code;
         } finally {
-            CloseHandle(info.process);
+            try {
+                if (created && !evidence.Resumed) {
+                    evidence.SuspendedChildCleanupAttempted = true;
+                    StopOrchestrator(info, evidence);
+                }
+            } finally {
+                if (created) {
+                    CloseHandle(info.thread);
+                    CloseHandle(info.process);
+                }
+            }
         }
     }
 }
@@ -514,8 +694,11 @@ public static class ArubaDistributionFixtureLogon {
         if ($argument.Contains('"') -or $argument.EndsWith('\')) { throw 'Unsafe fixture argument' }
     }
     $commandArguments = ($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $mainLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lifecycle')
+    $childLaunches += $mainLaunch
     $exitCode = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
-        $python, $commandArguments, $root, $desktopLease.DesktopName, [uint32]($TimeoutSeconds * 1000))
+        $python, $commandArguments, $root, $desktopLease, $namespaceLease, $sid,
+        $mainLaunch, [uint32]($TimeoutSeconds * 1000))
     if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) {
         throw "No standard-user lifecycle evidence was produced (exit $exitCode)"
     }
@@ -524,6 +707,11 @@ public static class ArubaDistributionFixtureLogon {
         # Preserve the actual product failure before checking missing later
         # phases; the full redacted cause and snapshot stay in the receipt.
         throw "Standard-user lifecycle failed in phase $($result.phase), fixture exit $exitCode, failure type $($result.failure.type)."
+    }
+    if (!$mainLaunch.StartedSuspended -or !$mainLaunch.TokenUserMatches -or !$mainLaunch.StandardToken -or
+        !$mainLaunch.SessionMatches -or !$mainLaunch.NamespaceLogonAccessGranted -or !$mainLaunch.GuiLogonAccessGranted -or
+        !$mainLaunch.Resumed -or $mainLaunch.ResumePreviousCount -ne 1 -or !$mainLaunch.Exited) {
+        throw 'Actual child logon-session authorization was not confirmed.'
     }
     $required = @('first_install', 'repeat_launch', 'running_app_blocks_update_and_uninstall',
                   'start_menu_relaunch', 'uninstall_preserves_user_state', 'older_fixture_install',
@@ -586,7 +774,7 @@ public static class ArubaDistributionFixtureLogon {
     # run a separate bounded, read-only capture under the SAME standard-user
     # token/profile/desktop. This mode cannot qualify a lifecycle pass, launch an
     # EXE, stop the server, or change program/data files.
-    if ($hostFailure -and $created -and $desktopLease -and $commandArguments) {
+    if ($hostFailure -and $created -and $desktopLease -and $namespaceLease -and $commandArguments) {
         $haveDiagnostics = $false
         if (Test-Path -LiteralPath $receipt -PathType Leaf) {
             try {
@@ -605,8 +793,13 @@ public static class ArubaDistributionFixtureLogon {
                 $diagnosticArguments[$outputIndex] = $diagnosticReceipt
                 $diagnosticArguments += '--diagnostics-only'
                 $diagnosticCommand = ($diagnosticArguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+                # A new CPWL call has its own logon session: query that child's
+                # suspended token and keep its evidence separate from the trial.
+                $diagnosticLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('failure_diagnostics')
+                $childLaunches += $diagnosticLaunch
                 $diagnosticExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
-                    $python, $diagnosticCommand, $root, $desktopLease.DesktopName, 90000)
+                    $python, $diagnosticCommand, $root, $desktopLease, $namespaceLease, $sid,
+                    $diagnosticLaunch, 90000)
                 if (Test-Path -LiteralPath $diagnosticReceipt -PathType Leaf) {
                     $hostDiagnostics = Get-Content -LiteralPath $diagnosticReceipt -Raw -Encoding utf8 |
                         ConvertFrom-Json -AsHashtable
@@ -692,12 +885,15 @@ public static class ArubaDistributionFixtureLogon {
     $final.host_fixture = @{ github_hosted=$hosted; explicitly_opted_in=[bool]$AllowNonHostedFixture;
                             desktop_name=$(if ($desktopLease) { $desktopLease.DesktopName } else { $null });
                             scoped_gui_access_granted=($null -ne $desktopLease);
+                            child_logon_launches=$childLaunches;
+                            gui_logon_sids=@(if ($desktopLease) { $desktopLease.GrantedLogonSids });
                             station_access_mask='0x000F037F'; desktop_access_mask='0x000F01FF';
                             original_gui_dacls_restored=$desktopAclRestored;
                             namespace_session_id=$(if ($namespaceLease) { $namespaceLease.SessionId } else { $null });
                             namespace_directory=$(if ($namespaceLease) { $namespaceLease.DirectoryName } else { $null });
                             namespace_access_mask='0x0000000F';
                             scoped_namespace_access_granted=($null -ne $namespaceLease -and $namespaceLease.Granted);
+                            namespace_logon_sids=@(if ($namespaceLease) { $namespaceLease.GrantedLogonSids });
                             original_namespace_dacl_restored=$namespaceAclRestored;
                             profile_cleanup_deferred_until_runner_teardown=$profileCleanupDeferred;
                             account_cleanup_deferred=$accountCleanupDeferred;
