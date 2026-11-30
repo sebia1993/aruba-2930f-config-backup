@@ -235,7 +235,20 @@ def _safe_crashpad_value(key: str, value: str | None) -> str | None:
     lowered = key.casefold()
     if lowered not in _SAFE_CRASHPAD_KEYS and not any(
         token in lowered
-        for token in ("sbox", "sandbox", "error", "status", "hresult", "exit", "reason")
+        for token in (
+            "sbox",
+            "sandbox",
+            "error",
+            "status",
+            "hresult",
+            "exit",
+            "reason",
+            "job",
+            "winsta",
+            "desktop",
+            "appcontainer",
+            "crash",
+        )
     ):
         return None
     cleaned = value.strip()
@@ -245,7 +258,7 @@ def _safe_crashpad_value(key: str, value: str | None) -> str | None:
 
 
 def _summarize_single_minidump(path: Path) -> dict[str, object]:
-    entry: dict[str, object] = {"annotation_keys": [], "safe_annotations": {}}
+    entry: dict[str, object] = {"stream_types": [], "annotation_keys": [], "safe_annotations": {}}
     try:
         size = path.stat().st_size
         if size < 32 or size > 64 * 1024 * 1024:
@@ -266,11 +279,14 @@ def _summarize_single_minidump(path: Path) -> dict[str, object]:
                 entry["status"] = "truncated"
                 return entry
             cp_rva = 0
+            stream_types: list[str] = []
             for offset in range(0, len(directory), 12):
                 stream_type, data_size, rva = struct.unpack_from("<III", directory, offset)
-                if stream_type == 0x4B6B0001 and data_size >= 52 and rva + 52 <= size:
+                if len(stream_types) < 32:
+                    stream_types.append(f"0x{stream_type:08X}")
+                if stream_type == 0x43500001 and data_size >= 52 and rva + 52 <= size:
                     cp_rva = rva
-                    break
+            entry["stream_types"] = stream_types
             if not cp_rva:
                 entry["status"] = "no_crashpad_info"
                 return entry

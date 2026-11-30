@@ -292,7 +292,7 @@ def test_minidump_crashpad_summary_allowlists_keys_and_drops_pii(tmp_path):
 
     # Fill header, directory, and CrashpadInfo
     buf[0:32] = struct.pack("<4sIIIIIQ", b"MDMP", 0xA793, 1, 32, 0, 0, 0)
-    buf[32:44] = struct.pack("<III", 0x4B6B0001, 52, 44)
+    buf[32:44] = struct.pack("<III", 0x43500001, 52, 44)
     buf[44:96] = struct.pack(
         "<I16s16sIIII",
         1,
@@ -308,6 +308,7 @@ def test_minidump_crashpad_summary_allowlists_keys_and_drops_pii(tmp_path):
     summary = fixture.minidump_crashpad_summary(reports)
     assert len(summary) == 1
     assert summary[0]["status"] == "ok"
+    assert summary[0]["stream_types"] == ["0x43500001"]
     assert summary[0]["safe_annotations"] == {
         "ptype": "browser",
         "sbox-error": "17",
