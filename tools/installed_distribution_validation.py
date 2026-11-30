@@ -11,6 +11,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import ntpath
 import os
 import platform
 import re
@@ -80,6 +81,91 @@ def diagnostic_error(error):
         "winerror": getattr(error, "winerror", None),
         "message": diagnostic_text(str(error), 2048),
     }
+
+
+def browser_title_class(title, expected):
+    """Classify a title without returning any browser-controlled text."""
+    if not title:
+        return "empty"
+    if title == expected:
+        return "exact"
+    if title == expected + " - Microsoft Edge":
+        return "branded"
+    return "product_prefix" if title.startswith(expected) else "other"
+
+
+def edge_argument_evidence(arguments, executable, expected_executable, profile, app_url):
+    """Only enums/booleans leave this comparison of transient process arguments."""
+
+    def values(name):
+        found = []
+        for index, argument in enumerate(arguments or ()):
+            if argument.startswith(name + "="):
+                found.append(argument[len(name) + 1 :])
+            elif argument == name:
+                found.append(arguments[index + 1] if index + 1 < len(arguments) else "")
+        return found
+
+    def same_path(left, right):
+        return bool(left and right) and ntpath.normcase(ntpath.normpath(str(left))) == (
+            ntpath.normcase(ntpath.normpath(str(right)))
+        )
+
+    kinds, profiles, apps = values("--type"), values("--user-data-dir"), values("--app")
+    kind = "browser" if not kinds else kinds[0] if len(kinds) == 1 else "other"
+    if kind not in {"browser", "renderer", "gpu-process", "utility", "crashpad-handler", "zygote"}:
+        kind = "other"
+    return {
+        "kind": kind if arguments else "unavailable",
+        "expected_executable_matches": same_path(executable, expected_executable),
+        "profile_argument_present": bool(profiles),
+        "profile_argument_matches": len(profiles) == 1 and same_path(profiles[0], profile),
+        "app_argument_present": bool(apps),
+        "app_comparison_available": bool(app_url),
+        "app_argument_matches": len(apps) == 1 and bool(app_url) and apps[0] == app_url,
+    }
+
+
+def validated_restricted_probe(value, session):
+    """Reject malformed helper output before it can become persistent evidence."""
+    flags = {
+        "standard_token_and_session_verified",
+        "started_without_thread_token",
+        "logon_only_restriction_verified",
+        "reverted_and_no_thread_token",
+    }
+    if (
+        not isinstance(value, dict)
+        or set(value) != flags | {"scope", "expected_session", "flags", "baseline", "restricted"}
+        or value["scope"] != "synthetic_logon_sid_only_not_edge_policy"
+        or type(value["expected_session"]) is not int
+        or value["expected_session"] != session
+        or type(value["flags"]) is not int
+        or value["flags"] != 0
+        or any(value[name] is not True for name in flags)
+    ):
+        raise ValueError("Malformed restricted namespace helper evidence")
+    for name in ("baseline", "restricted"):
+        row = value[name]
+        if (
+            not isinstance(row, dict)
+            or set(row)
+            != {"path", "access_mask", "ntstatus", "ntstatus_hex", "winerror", "opened", "closed"}
+            or row["path"] != f"\\Sessions\\{session}\\BaseNamedObjects"
+            or row["access_mask"] != "0x0000000F"
+            or type(row["ntstatus"]) is not int
+            or not 0 <= row["ntstatus"] <= 0xFFFFFFFF
+            or row["ntstatus_hex"] != f"0x{row['ntstatus']:08X}"
+            or type(row["winerror"]) is not int
+            or not 0 <= row["winerror"] <= 0xFFFFFFFF
+            or row["opened"] is not (row["ntstatus"] == 0)
+            or row["closed"] is not row["opened"]
+            or (row["winerror"] == 0) != row["opened"]
+        ):
+            raise ValueError("Malformed restricted directory access evidence")
+    if not value["baseline"]["opened"]:
+        raise ValueError("Helper baseline directory access did not succeed")
+    return value
 
 
 def single_ok_button_id(controls):
@@ -490,7 +576,7 @@ class Windows:
             return False
         raise ctypes.WinError(ctypes.get_last_error())
 
-    def probe_directory_access(self, session, record_result):
+    def directory_access_probe(self, session):
         if not 0 < session < 0xFFFFFFFF:
             raise RuntimeError("Native namespace probe requires the expected nonzero session")
 
@@ -529,7 +615,11 @@ class Windows:
         attributes.object_name = ctypes.pointer(name)
         # Open only this existing exact directory. No case-insensitive lookup,
         # creation, alternate namespace, ACL modification or inherited handle.
-        for mask in (0x00000007, 0x0000000F):
+        buffers = (text, name, attributes)  # Keep native pointers alive through each call.
+
+        def probe(mask):
+            if mask not in (0x00000007, 0x0000000F):
+                raise RuntimeError("Unexpected namespace probe access mask")
             handle = wintypes.HANDLE()
             result = {
                 "path": path,
@@ -539,7 +629,7 @@ class Windows:
             }
             try:
                 status = native.NtOpenDirectoryObject(
-                    ctypes.byref(handle), mask, ctypes.byref(attributes)
+                    ctypes.byref(handle), mask, ctypes.byref(buffers[2])
                 )
                 result.update(
                     ntstatus=status & 0xFFFFFFFF,
@@ -552,7 +642,160 @@ class Windows:
                     result["closed"] = bool(self.kernel.CloseHandle(handle))
                     if not result["closed"]:
                         result["close_winerror"] = ctypes.get_last_error()
-            record_result(result)
+            return result
+
+        return probe
+
+    def probe_directory_access(self, session, record_result):
+        probe = self.directory_access_probe(session)
+        for mask in (0x00000007, 0x0000000F):
+            record_result(probe(mask))
+
+    def restricted_namespace_probe(self, session):
+        """Helper-process-only synthetic access check, not an Edge token emulator."""
+        probe = self.directory_access_probe(session)
+
+        class SidAttributes(ctypes.Structure):
+            _fields_ = [("sid", ctypes.c_void_p), ("attributes", wintypes.DWORD)]
+
+        class TokenGroups(ctypes.Structure):
+            _fields_ = [("count", wintypes.DWORD), ("groups", SidAttributes * 1)]
+
+        self.kernel.GetCurrentThread.restype = wintypes.HANDLE
+        for name, arguments in (
+            (
+                "OpenThreadToken",
+                [wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, ctypes.POINTER(wintypes.HANDLE)],
+            ),
+            (
+                "CreateRestrictedToken",
+                [
+                    wintypes.HANDLE,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
+                    ctypes.POINTER(SidAttributes),
+                    ctypes.POINTER(wintypes.HANDLE),
+                ],
+            ),
+            ("ImpersonateLoggedOnUser", [wintypes.HANDLE]),
+            ("RevertToSelf", []),
+            ("IsValidSid", [ctypes.c_void_p]),
+            ("EqualSid", [ctypes.c_void_p, ctypes.c_void_p]),
+        ):
+            function = getattr(self.advapi, name)
+            function.argtypes, function.restype = arguments, wintypes.BOOL
+
+        def no_thread_token():
+            handle = wintypes.HANDLE()
+            if self.advapi.OpenThreadToken(
+                self.kernel.GetCurrentThread(), 8, True, ctypes.byref(handle)
+            ):
+                self.kernel.CloseHandle(handle)
+                return False
+            error = ctypes.get_last_error()
+            if error != 1008:  # ERROR_NO_TOKEN is the only acceptable absence proof.
+                raise ctypes.WinError(error)
+            return True
+
+        def token_data(token, kind):
+            needed = wintypes.DWORD()
+            self.advapi.GetTokenInformation(token, kind, None, 0, ctypes.byref(needed))
+            if not 4 <= needed.value <= 16384:
+                raise RuntimeError("Unexpected token information size")
+            buffer = ctypes.create_string_buffer(needed.value)
+            if not self.advapi.GetTokenInformation(
+                token, kind, buffer, len(buffer), ctypes.byref(needed)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return buffer
+
+        if not no_thread_token():
+            raise RuntimeError("Namespace probe helper already has an impersonation token")
+        token, restricted = wintypes.HANDLE(), wintypes.HANDLE()
+        if not self.advapi.OpenProcessToken(
+            self.kernel.GetCurrentProcess(),
+            0x000A,
+            ctypes.byref(token),  # QUERY | DUPLICATE.
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            process_session = wintypes.DWORD()
+            if not self.kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(process_session)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if (
+                wintypes.DWORD.from_buffer(token_data(token, 20)).value != 0
+                or wintypes.DWORD.from_buffer(token_data(token, 12)).value != session
+                or process_session.value != session
+            ):
+                raise RuntimeError("Probe must retain the standard fixture token and session")
+            logon_buffer = token_data(token, 28)  # TokenLogonSid, a pointer-aligned TOKEN_GROUPS.
+            if len(logon_buffer) < ctypes.sizeof(TokenGroups):
+                raise RuntimeError("Invalid logon SID information")
+            groups = TokenGroups.from_buffer(logon_buffer)
+            logon = groups.groups[0]
+            if (
+                groups.count != 1
+                or logon.attributes & 0xC0000000 != 0xC0000000
+                or not self.advapi.IsValidSid(logon.sid)
+            ):
+                raise RuntimeError("Expected exactly one current logon SID")
+            sid_text = wintypes.LPWSTR()
+            if not self.advapi.ConvertSidToStringSidW(logon.sid, ctypes.byref(sid_text)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                if not re.fullmatch(r"S-1-5-5-[0-9]+-[0-9]+", sid_text.value):
+                    raise RuntimeError("Unexpected current logon SID shape")
+            finally:
+                self.kernel.LocalFree(sid_text)
+            only_logon = SidAttributes(logon.sid, 0)
+            if not self.advapi.CreateRestrictedToken(
+                token, 0, 0, None, 0, None, 1, ctypes.byref(only_logon), ctypes.byref(restricted)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            restricted_buffer = token_data(restricted, 11)  # TokenRestrictedSids.
+            if len(restricted_buffer) < ctypes.sizeof(TokenGroups):
+                raise RuntimeError("Invalid restricted SID information")
+            restricted_groups = TokenGroups.from_buffer(restricted_buffer)
+            if restricted_groups.count != 1 or not self.advapi.EqualSid(
+                restricted_groups.groups[0].sid, logon.sid
+            ):
+                raise RuntimeError(
+                    "Probe token does not have exactly the current logon SID restriction"
+                )
+            result = {
+                "scope": "synthetic_logon_sid_only_not_edge_policy",
+                "expected_session": session,
+                "standard_token_and_session_verified": True,
+                "started_without_thread_token": True,
+                "logon_only_restriction_verified": True,
+                "flags": 0,
+                "baseline": probe(0x0000000F),
+            }
+            if not self.advapi.ImpersonateLoggedOnUser(restricted):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                # Only an existing exact BNO directory is opened. No persistence,
+                # object creation, security changes, or callbacks run impersonated.
+                result["restricted"] = probe(0x0000000F)
+            finally:
+                if not self.advapi.RevertToSelf():
+                    os._exit(93)  # Isolated helper: never continue under an unknown token.
+                try:
+                    restored = no_thread_token()
+                except Exception:
+                    os._exit(93)
+                if not restored:
+                    os._exit(93)
+            result["reverted_and_no_thread_token"] = True
+            return result
+        finally:
+            if restricted:
+                self.kernel.CloseHandle(restricted)
+            self.kernel.CloseHandle(token)
 
     def probe_local_mutex(self, name, record_step):
         if not re.fullmatch(r"Local\\Aruba2930F\.FixtureProbe\.[0-9a-f]{32}", name):
@@ -728,11 +971,22 @@ class Windows:
             )
         return controls
 
-    def owned_processes(self, expected_sid):
+    def command_arguments(self, command):
+        if not command:
+            return None
+        count = ctypes.c_int()
+        parsed = self.shell.CommandLineToArgvW(command, ctypes.byref(count))
+        if not parsed:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return tuple(parsed[index] for index in range(count.value))
+        finally:
+            self.kernel.LocalFree(parsed)
+
+    def owned_processes(self, expected_sid, expected_profile=None, expected_app=None):
         if not re.fullmatch(r"S-1(?:-[0-9]+)+", expected_sid):
             raise RuntimeError("Invalid fixture SID for diagnostic inspection")
-        return powershell(
-            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+        result = powershell(
             "$mine = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
             f"if ($mine -cne '{expected_sid}') {{ throw 'Unexpected diagnostic identity' }}; "
             "$rows = @(foreach ($p in Get-CimInstance Win32_Process) { "
@@ -743,10 +997,41 @@ class Windows:
             "@{ pid=[int]$p.ProcessId; parent_pid=[int]$p.ParentProcessId; "
             "name=$p.Name; executable=$p.ExecutablePath; session_id=[int]$p.SessionId; "
             "created_utc=$(if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString('o') }); "
+            "_command_line=$(if ($p.Name -ieq 'msedge.exe') { $p.CommandLine }); "
             "thread_count=[int]$p.ThreadCount; handle_count=[int]$p.HandleCount; "
             "working_set_bytes=[long]$p.WorkingSetSize } } }); "
-            "@{ ownership='exact fixture token SID'; processes=$rows } | ConvertTo-Json -Depth 5 -Compress"
+            "$json=@{ ownership='exact fixture token SID'; processes=$rows } | "
+            "ConvertTo-Json -Depth 5 -Compress; "
+            "$bytes=[Text.UTF8Encoding]::new($false).GetBytes($json); "
+            "$stream=[Console]::OpenStandardOutput(); $stream.Write($bytes,0,$bytes.Length); "
+            "$stream.Flush()"
         )
+        expected_executable = next(
+            (
+                path
+                for variable in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")
+                if os.environ.get(variable)
+                and (
+                    path := Path(os.environ[variable]) / "Microsoft/Edge/Application/msedge.exe"
+                ).is_file()
+            ),
+            None,
+        )
+        rows = result["processes"]
+        result["truncated"] = len(rows) > 100
+        result["processes"] = rows[:100]
+        for row in result["processes"]:
+            # The raw CIM value never enters a receipt or an exception message.
+            command = row.pop("_command_line", None)
+            if str(row.get("name", "")).casefold() == "msedge.exe":
+                row["edge"] = edge_argument_evidence(
+                    self.command_arguments(command),
+                    row.get("executable"),
+                    expected_executable,
+                    expected_profile,
+                    expected_app,
+                )
+        return result
 
     def owned_windows(self, processes):
         owned = {int(item["pid"]): item for item in processes}
@@ -766,9 +1051,7 @@ class Windows:
             self.user.GetWindowTextW(hwnd, title, len(title))
             browser = str(owned[pid.value].get("name", "")).casefold() == "msedge.exe"
             safe_title = (
-                "[browser title omitted]"
-                if browser and title.value != self.application_title
-                else diagnostic_text(title.value, 1024)
+                "[browser title omitted]" if browser else diagnostic_text(title.value, 1024)
             )
             item = {
                 "hwnd": int(hwnd),
@@ -779,6 +1062,9 @@ class Windows:
                 "minimized": bool(self.user.IsIconic(hwnd)),
                 "unresponsive": bool(self.user.IsHungAppWindow(hwnd)),
             }
+            if browser:
+                item["title_class"] = browser_title_class(title.value, self.application_title)
+                item["edge"] = owned[pid.value].get("edge", {})
             if not browser and kind.value == "#32770" and item["visible"]:
                 item["controls"] = self.dialog_controls(hwnd, deadline)
             result.append(item)
@@ -900,7 +1186,7 @@ class Trial:
         section("mutexes", self.mutex_diagnostics)
         section(
             "owned_processes",
-            lambda: self.win.owned_processes(self.record["identity"]["sid"]),
+            lambda: self.win.owned_processes(self.record["identity"]["sid"], self.browser_profile),
         )
         processes = snapshot["owned_processes"].get("processes", [])
         section("owned_windows", lambda: self.win.owned_windows(processes))
@@ -975,6 +1261,51 @@ class Trial:
             probe["elapsed_seconds"] = round(time.monotonic() - started, 6)
             atomic_json(self.args.output, self.record)
 
+    def restricted_namespace_diagnostics(self):
+        self.progress("restricted_namespace_diagnosis")
+        observation = {"diagnosis_complete": False}
+        self.record["restricted_namespace_probe"] = observation
+        atomic_json(self.args.output, self.record)
+        try:
+            child = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(Path(__file__).resolve()),
+                    "--restricted-namespace-helper",
+                    str(self.args.expected_session),
+                ],
+                capture_output=True,
+                encoding="utf-8",
+                timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            observation["helper_exit_code"] = child.returncode
+            observation["helper_exited"] = True
+            if child.returncode != 0:
+                observation["failure"] = (
+                    "restoration_not_proven" if child.returncode == 93 else "helper_failed"
+                )
+                raise RuntimeError("Synthetic restricted namespace helper failed")
+            if len(child.stdout) > 8192 or child.stderr:
+                raise ValueError("Unexpected restricted namespace helper output")
+            observation.update(
+                validated_restricted_probe(json.loads(child.stdout), self.args.expected_session)
+            )
+            observation["diagnosis_complete"] = True
+            # Denial is the observation, not a reason to skip the actual EXE trial.
+            observation["access_allowed"] = observation["restricted"]["opened"]
+        except Exception as error:
+            observation.setdefault("failure", "diagnosis_failed")
+            observation["error_type"] = type(error).__name__
+            if isinstance(error, subprocess.TimeoutExpired):
+                # subprocess.run kills and waits for this isolated helper only.
+                observation["helper_stopped_on_timeout"] = True
+            # This optional helper never impersonates the parent. A failed
+            # diagnosis must not suppress the unchanged actual EXE trial.
+        finally:
+            atomic_json(self.args.output, self.record)
+
     def installation_diagnostics(self):
         names = (
             "VERSION.txt",
@@ -1030,7 +1361,13 @@ class Trial:
         if not folder.resolve().is_relative_to(self.state_root):
             return {"outside_fixture_root": True}
         candidates = []
-        for pattern in ("download-launcher-*.log", "download-setup-*.log", "startup.jsonl*"):
+        for pattern in (
+            "download-launcher-*.log",
+            "download-setup-*.log",
+            "startup.jsonl*",
+            "lifecycle.jsonl",
+            "lifecycle.jsonl.1",
+        ):
             candidates.extend(
                 sorted(folder.glob(pattern), key=lambda path: path.stat().st_mtime)[-2:]
             )
@@ -1253,20 +1590,77 @@ class Trial:
         except FileNotFoundError, json.JSONDecodeError, URLError, TimeoutError, ConnectionError:
             return None
 
+    def window_wait_diagnostics(self, info, started, include_processes):
+        sample = {
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "captured_utc": datetime.now(UTC).isoformat(),
+            "server_info_present": (self.data / "server-info.json").is_file(),
+        }
+        try:
+            live = self.server()  # /health only: never authenticates or attaches presence.
+            sample["healthy"] = live is not None
+            sample["same_instance"] = bool(live and live["instance"] == info["instance"])
+        except Exception as error:
+            sample["health_inspection_error"] = diagnostic_error(error)
+        if include_processes:
+            try:
+                processes = self.win.owned_processes(
+                    self.record["identity"]["sid"],
+                    self.browser_profile,
+                    f"http://127.0.0.1:{info['port']}/start/{info['launch']}",
+                )
+                edges = [
+                    row
+                    for row in processes["processes"]
+                    if str(row.get("name", "")).casefold() == "msedge.exe"
+                ]
+                sample["edge_processes"] = edges
+                sample["processes_truncated"] = processes["truncated"]
+                sample["windows"] = self.win.owned_windows(edges)
+            except Exception as error:
+                sample["window_inspection_error"] = diagnostic_error(error)
+        return sample
+
     def running(self, version):
         info = wait_for(
             "Installed local web server did not become healthy", self.server, timeout=60
         )
         if info["version"] != version:
             raise RuntimeError("The actual private runtime is not the expected product version")
+        observation = {"phase": self.phase, "samples": []}
+        self.record.setdefault("window_waits", []).append(observation)
+        started, next_sample = time.monotonic(), 0.0
+        snapshot_times = iter((0, 5, 15, 30, 55))
+        next_snapshot = next(snapshot_times)
+
+        def ready_windows():
+            nonlocal next_sample, next_snapshot
+            windows = self.win.windows(self.browser_profile)  # Existing acceptance gates.
+            elapsed = time.monotonic() - started
+            if not windows and elapsed >= next_sample and len(observation["samples"]) < 31:
+                full = elapsed >= next_snapshot
+                observation["samples"].append(self.window_wait_diagnostics(info, started, full))
+                if full:
+                    next_snapshot = next(snapshot_times, float("inf"))
+                next_sample = time.monotonic() - started + 2
+                atomic_json(self.args.output, self.record)
+            return windows
+
         windows = wait_for(
             "Dedicated installed application window did not appear",
-            lambda: self.win.windows(self.browser_profile),
+            ready_windows,
             timeout=60,
         )
         if len(windows) != 1:
             raise RuntimeError("Expected exactly one owned application window")
-        return info, windows[0]
+        live = self.server()
+        if (
+            live is None
+            or any(live[key] != info[key] for key in ("pid", "instance", "version"))
+            or live["version"] != version
+        ):
+            raise RuntimeError("Application window appeared without the original healthy backend")
+        return live, windows[0]
 
     def stop(self):
         def stage(name):
@@ -1504,6 +1898,7 @@ class Trial:
         self.record["artifacts"] = artifacts
         self.record["installer_sha256"] = artifacts["installer"]["sha256"]
         self.namespace_preflight()
+        self.restricted_namespace_diagnostics()
         self.ready_for_cleanup = True
 
         self.progress("first_plain_install_and_automatic_launch")
@@ -1769,6 +2164,13 @@ class Trial:
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--restricted-namespace-helper":
+        try:
+            result = Windows().restricted_namespace_probe(int(sys.argv[2]))
+        except Exception:
+            return 92  # No raw exception, browser data or command enters helper output.
+        print(json.dumps(result), flush=True)  # Reversion has already been proved.
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("installer", "previous", "newer", "output", "product"):
         parser.add_argument("--" + name, type=Path, required=True)

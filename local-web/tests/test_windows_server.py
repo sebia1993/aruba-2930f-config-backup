@@ -173,6 +173,108 @@ class InstalledServerTests(unittest.TestCase):
             host.service_actions()
             notify.assert_not_called()
 
+    def test_lifecycle_diagnostics_distinguish_attach_timeout_and_last_browser(self):
+        runtime = self.server
+        for attach, reason in ((False, "attachment_timeout"), (True, "last_presence_closed")):
+            with (
+                self.subTest(reason=reason),
+                runtime.LocalServer(("127.0.0.1", 0), runtime.Handler) as host,
+                patch.object(runtime, "write_lifecycle_event", create=True) as log,
+                patch.object(runtime.time, "monotonic", return_value=100),
+                patch.object(runtime.threading, "Thread"),
+            ):
+                host.jobs = runtime.Jobs(self.data)
+                host._lifecycle_directory = self.data
+                host.browser_opening()
+                if attach:
+                    with host.browser_connection(object()):
+                        pass
+                with patch.object(runtime.time, "monotonic", return_value=200):
+                    host.service_actions()
+                shutdown = [c for c in log.call_args_list if c.args[1] == "automatic_shutdown"]
+                self.assertEqual(len(shutdown), 1)
+                self.assertEqual(shutdown[0].kwargs, {"reason": reason, "active_browsers": 0})
+                self.assertEqual(host._stopping, True)
+
+    def test_lifecycle_diagnostics_have_a_per_server_limit_and_no_portable_writes(self):
+        runtime = self.server
+        with (
+            runtime.LocalServer(("127.0.0.1", 0), runtime.Handler) as host,
+            patch.object(runtime, "write_lifecycle_event", create=True) as log,
+        ):
+            host.lifecycle("serving")
+            log.assert_not_called()
+            host._lifecycle_directory = self.data
+            for _ in range(150):
+                host.lifecycle("static_response", route="script", status=200)
+            self.assertEqual(log.call_count, 128)
+            for _ in range(2):
+                host.lifecycle("automatic_shutdown", reason="attachment_timeout", active_browsers=0)
+                host.lifecycle("stopped")
+            self.assertEqual(log.call_count, 130)
+
+    def test_lifecycle_writes_follow_ready_and_do_not_hold_browser_lock(self):
+        runtime = self.server
+        with runtime.LocalServer(("127.0.0.1", 0), runtime.Handler) as host:
+            host.jobs = runtime.Jobs(self.data)
+            host._lifecycle_directory = self.data
+            ready = Mock()
+            host._startup_ready = ready
+
+            def write(*_, **__):
+                ready.assert_called_once_with()
+                self.assertFalse(host._browser_lock.locked())
+
+            with patch.object(runtime, "write_lifecycle_event", side_effect=write):
+                host.service_actions()
+                with host.browser_connection(object()):
+                    pass
+                host.claim_shutdown()
+
+    def test_http_diagnostics_classify_responses_without_request_secrets(self):
+        runtime = self.server
+        paths = [
+            "/start/private-launch",
+            "/",
+            "/api/bootstrap?private=never-log-this",
+            "/static/browser-presence.js?token=never-log-this",
+            "/static/app.js",
+        ]
+        with (
+            runtime.LocalServer(("127.0.0.1", 0), runtime.Handler) as host,
+            patch.object(runtime, "write_lifecycle_event", create=True) as log,
+        ):
+            host.product = self.product
+            host._lifecycle_directory = self.data
+            host.jobs = runtime.Jobs(self.data)
+            host.cookie_name, host.cookie, host.token = "session", "private", "secret"
+            host.launch, host.instance = "private-launch", "a" * 32
+            worker = Thread(target=lambda: [host.handle_request() for _ in paths], daemon=True)
+            worker.start()
+            for path in paths:
+                connection = HTTPConnection("127.0.0.1", host.server_port, timeout=3)
+                connection.request(
+                    "GET",
+                    path,
+                    headers={
+                        "Cookie": "session=private",
+                        "Sec-Fetch-Mode": "navigate",
+                        "Sec-Fetch-Dest": "document",
+                    },
+                )
+                response = connection.getresponse()
+                self.assertIn(response.status, (200, 303))
+                response.read()
+                connection.close()
+            worker.join(5)
+            rows = [(c.args[1], c.kwargs) for c in log.call_args_list]
+            self.assertIn(("authenticated_document", {"route": "index"}), rows)
+            self.assertIn(("bootstrap_response", {"route": "bootstrap", "status": 200}), rows)
+            self.assertIn(("static_response", {"route": "presence_script", "status": 200}), rows)
+            rendered = repr(rows)
+            for private in ("private-launch", "never-log-this", "secret", "session=private"):
+                self.assertNotIn(private, rendered)
+
     def test_duplicate_ack_follows_successful_existing_window_activation(self):
         runtime = self.server
         events = []

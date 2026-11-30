@@ -9,6 +9,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -224,6 +225,104 @@ class InstalledShellTests(unittest.TestCase):
         self.assertNotIn("test-secret", path.read_text())
         self.assertNotIn("private-token", path.read_text())
         self.assertNotIn("Private", path.read_text())
+
+    def test_lifecycle_log_records_only_fixed_events_and_fields(self):
+        events = (
+            ("serving", {}),
+            ("authenticated_document", {"route": "index"}),
+            ("static_response", {"route": "presence_script", "status": 200}),
+            ("bootstrap_response", {"route": "bootstrap", "status": 200}),
+            ("presence_attached", {"active_browsers": 1}),
+            ("presence_detached", {"active_browsers": 0}),
+            ("automatic_shutdown", {"reason": "attachment_timeout"}),
+            ("manual_shutdown", {}),
+            ("stopped", {}),
+        )
+        for event, fields in events:
+            self.assertTrue(shell.write_lifecycle_event(self.data, event, **fields))
+        path = self.data / "logs" / "lifecycle.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(len(rows), len(events))
+        for row, (event, fields) in zip(rows, events, strict=True):
+            self.assertEqual(row["event"], event)
+            self.assertEqual(row["pid"], os.getpid())
+            self.assertRegex(row["time"], r"^\d{4}-\d{2}-\d{2}T.*\+00:00$")
+            self.assertEqual(set(row), {"time", "pid", "event", *fields})
+            for field, value in fields.items():
+                self.assertEqual(row[field], value)
+        self.assertFalse((self.data / "logs" / "startup.jsonl").exists())
+
+    def test_lifecycle_log_rejects_arbitrary_events_keys_and_values(self):
+        class PrivateValue:
+            def __str__(self):
+                raise AssertionError("Private values must not be stringified")
+
+        invalid = [
+            ("http://127.0.0.1/start/private-token", {}),
+            (["serving"], {}),
+            (PrivateValue(), {}),
+            ("serving", {"url": "private-token"}),
+            ("serving", {"title": "private-title"}),
+            ("serving", {"pid": 123}),
+            ("static_response", {"route": "/static/private.js"}),
+            ("static_response", {"route": PrivateValue()}),
+            ("static_response", {"status": "200"}),
+            ("static_response", {"status": True}),
+            ("static_response", {"status": 999}),
+            ("presence_attached", {"active_browsers": -1}),
+            ("presence_attached", {"active_browsers": 4097}),
+            ("presence_attached", {"active_browsers": True}),
+            ("presence_attached", {"active_browsers": 1.5}),
+            ("automatic_shutdown", {"reason": "private data"}),
+        ]
+        for event, fields in invalid:
+            with self.subTest(event_type=type(event).__name__, keys=tuple(fields)):
+                self.assertFalse(shell.write_lifecycle_event(self.data, event, **fields))
+        self.assertFalse((self.data / "logs" / "lifecycle.jsonl").exists())
+
+    def test_lifecycle_log_write_failures_do_not_interrupt_the_caller(self):
+        for operation in ("mkdir", "open", "replace"):
+            with self.subTest(operation=operation):
+                path = self.data / "logs" / "lifecycle.jsonl"
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"x" * (512 * 1024) if operation == "replace" else b"")
+                with patch.object(Path, operation, side_effect=OSError("private disk failure")):
+                    self.assertFalse(shell.write_lifecycle_event(self.data, "serving"))
+
+    def test_lifecycle_log_rotation_keeps_only_one_bounded_backup(self):
+        path = self.data / "logs" / "lifecycle.jsonl"
+        path.parent.mkdir()
+        original = b"x" * (512 * 1024 - 1)
+        path.write_bytes(original)
+        self.assertTrue(shell.write_lifecycle_event(self.data, "serving"))
+        backup = path.with_suffix(".jsonl.1")
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(json.loads(path.read_text())["event"], "serving")
+        replacement = b"y" * (512 * 1024)
+        path.write_bytes(replacement)
+        self.assertTrue(shell.write_lifecycle_event(self.data, "stopped"))
+        self.assertEqual(backup.read_bytes(), replacement)
+        self.assertLessEqual(path.stat().st_size, 512 * 1024)
+        self.assertEqual({file.name for file in path.parent.iterdir()}, {path.name, backup.name})
+
+    def test_concurrent_lifecycle_events_survive_rotation_as_complete_rows(self):
+        path = self.data / "logs" / "lifecycle.jsonl"
+        path.parent.mkdir()
+        original = b"x" * (512 * 1024)
+        path.write_bytes(original)
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(
+                executor.map(
+                    lambda count: shell.write_lifecycle_event(
+                        self.data, "presence_attached", active_browsers=count
+                    ),
+                    range(16),
+                )
+            )
+        self.assertTrue(all(results))
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(sorted(row["active_browsers"] for row in rows), list(range(16)))
+        self.assertEqual(path.with_suffix(".jsonl.1").read_bytes(), original)
 
     def test_no_visible_chrome_window_does_not_require_a_process_query(self):
         _, _, spawned = self.native_environment()

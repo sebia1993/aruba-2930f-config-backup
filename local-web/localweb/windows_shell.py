@@ -18,7 +18,7 @@ import subprocess
 import threading
 import time
 import webbrowser
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -618,6 +618,72 @@ def open_application(url, product, directory, *, reuse=False):
         return "opened"
 
 
+_DIAGNOSTIC_LOG_LOCK = threading.Lock()
+_DIAGNOSTIC_LOG_LIMIT = 512 * 1024
+_LIFECYCLE_EVENTS = frozenset(
+    {
+        "serving",
+        "authenticated_document",
+        "static_response",
+        "bootstrap_response",
+        "presence_attached",
+        "presence_detached",
+        "automatic_shutdown",
+        "manual_shutdown",
+        "stopped",
+    }
+)
+_LIFECYCLE_STRINGS = {
+    "route": frozenset(
+        {"index", "matrix", "script", "style", "presence_script", "bootstrap", "other"}
+    ),
+    "reason": frozenset({"attachment_timeout", "last_presence_closed"}),
+}
+_LIFECYCLE_STATUSES = frozenset({200, 201, 202, 204, 303, 400, 403, 404, 405, 409, 413, 500, 503})
+
+
+def _append_diagnostic_row(directory, filename, row):
+    try:
+        line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+        if len(line) > _DIAGNOSTIC_LOG_LIMIT:
+            return False
+        with _DIAGNOSTIC_LOG_LOCK:
+            folder = directory / "logs"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / filename
+            if path.exists() and path.stat().st_size + len(line) > _DIAGNOSTIC_LOG_LIMIT:
+                path.replace(path.with_suffix(".jsonl.1"))
+            with path.open("ab") as stream:
+                stream.write(line)
+        return True
+    except OSError, ValueError, TypeError:
+        return False
+
+
+def write_lifecycle_event(directory, event, **fields):
+    """Append bounded fixed enums only; rejected values and I/O failures are inert."""
+    if type(event) is not str or event not in _LIFECYCLE_EVENTS:
+        return False
+    for key, value in fields.items():
+        if key in _LIFECYCLE_STRINGS:
+            valid = type(value) is str and value in _LIFECYCLE_STRINGS[key]
+        elif key == "status":
+            valid = type(value) is int and value in _LIFECYCLE_STATUSES
+        elif key == "active_browsers":
+            valid = type(value) is int and 0 <= value <= 4096
+        else:
+            return False
+        if not valid:
+            return False
+    row = {
+        "time": datetime.now(UTC).isoformat(timespec="milliseconds"),
+        "pid": os.getpid(),
+        "event": event,
+        **fields,
+    }
+    return _append_diagnostic_row(directory, "lifecycle.jsonl", row)
+
+
 def write_startup_failure(directory, diagnostic, error):
     """Best effort bounded diagnostic codes only; never stringify an exception."""
 
@@ -643,11 +709,4 @@ def write_startup_failure(directory, diagnostic, error):
         timeout = getattr(cause, "timeout", None)
         if type(timeout) in (int, float) and 0 <= timeout <= 3600:
             row["timeout"] = timeout
-    with suppress(OSError):
-        folder = directory / "logs"
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / "startup.jsonl"
-        if path.exists() and path.stat().st_size >= 512 * 1024:
-            path.replace(path.with_suffix(".jsonl.1"))
-        with path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    _append_diagnostic_row(directory, "startup.jsonl", row)

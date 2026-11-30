@@ -28,6 +28,7 @@ from localweb.windows_shell import (  # noqa: E402
     load_product,
     open_application,
     startup_handoff,
+    write_lifecycle_event,
     write_startup_failure,
 )
 
@@ -105,6 +106,23 @@ class Handler(BaseHTTPRequestHandler):
         for name, value in extra.items():
             self.send_header(name, value)
         self.end_headers()
+        lifecycle = getattr(self.server, "lifecycle", None)
+        if lifecycle is not None:
+            # Only fixed route categories leave this request handler. Queries,
+            # launch links, cookies and device paths never enter diagnostics.
+            path = self.path.split("?", 1)[0]
+            if path == "/api/bootstrap":
+                lifecycle("bootstrap_response", route="bootstrap", status=code)
+            elif path in STATIC:
+                if path == "/":
+                    route = "index"
+                elif path == "/matrix":
+                    route = "matrix"
+                elif path == "/static/browser-presence.js":
+                    route = "presence_script"
+                else:
+                    route = "script" if path.endswith(".js") else "style"
+                lifecycle("static_response", route=route, status=code)
 
     def _json(self, value, code=200):
         data = json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -308,6 +326,11 @@ class Handler(BaseHTTPRequestHandler):
                     and self.headers.get("Sec-Fetch-Mode") == "navigate"
                     and self.headers.get("Sec-Fetch-Dest") == "document"
                 ):
+                    lifecycle = getattr(app, "lifecycle", None)
+                    if lifecycle is not None:
+                        lifecycle(
+                            "authenticated_document", route="index" if path == "/" else "matrix"
+                        )
                     app.browser_opening()
                 self._file(ROOT / "static" / STATIC[path], **extra)
             elif path == "/api/bootstrap":
@@ -601,15 +624,38 @@ class LocalServer(ThreadingHTTPServer):
         self._browser_lock = threading.Lock()
         self._browsers = set()
         self._close_after = None
+        self._close_reason = None
         self._stopping = False
         self._startup_ready = None
+        self._lifecycle_directory = None
+        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_count = 0
+        self._lifecycle_terminal = set()
+        self._serving_recorded = False
         super().__init__(*args, **kwargs)
+
+    def lifecycle(self, event, **fields):
+        if self._lifecycle_directory is None:
+            return
+        with self._lifecycle_lock:
+            # These are startup/closure diagnostics, not an HTTP access log.
+            # Bound both a process's output and the helper's rotated files.
+            if event in {"automatic_shutdown", "manual_shutdown", "stopped"}:
+                if event in self._lifecycle_terminal:
+                    return
+                self._lifecycle_terminal.add(event)
+            elif self._lifecycle_count >= 128:
+                return
+            else:
+                self._lifecycle_count += 1
+            write_lifecycle_event(self._lifecycle_directory, event, **fields)
 
     def browser_opening(self):
         # A top-level navigation can be closed before its JavaScript attaches.
         with self._browser_lock:
             if not self._browsers and not self._stopping:
                 self._close_after = time.monotonic() + self.browser_attach_grace
+                self._close_reason = "attachment_timeout"
 
     @contextmanager
     def browser_connection(self, connection):
@@ -618,44 +664,59 @@ class LocalServer(ThreadingHTTPServer):
                 raise Busy("서버를 종료하고 있습니다.")
             self._browsers.add(connection)
             self._close_after = None
+            self._close_reason = None
+            count = len(self._browsers)
+        self.lifecycle("presence_attached", active_browsers=count)
         try:
             yield
         finally:
             with self._browser_lock:
                 self._browsers.discard(connection)
+                count = len(self._browsers)
                 if not self._browsers and not self._stopping:
                     self._close_after = time.monotonic() + self.browser_close_grace
+                    self._close_reason = "last_presence_closed"
+            self.lifecycle("presence_detached", active_browsers=count)
 
     def claim_shutdown(self):
         with self._browser_lock:
             self.jobs.claim_shutdown()
             self._stopping = True
+            count = len(self._browsers)
+        self.lifecycle("manual_shutdown", active_browsers=count)
 
     def service_actions(self):
         # BaseServer invokes this only after entering its serving loop. The
         # callback is installed after browser opening succeeds, never at spawn.
+        serving, shutdown, shutdown_reason = False, False, None
         with self._browser_lock:
             if self._stopping:
                 return
             if self._startup_ready is not None:
                 ready, self._startup_ready = self._startup_ready, None
                 ready()
+            if not self._serving_recorded:
+                serving = self._serving_recorded = True
             if self._close_after is None:
                 self.jobs.tick_monitor()
-                return
-            if time.monotonic() < self._close_after:
-                return
-            self.jobs.invalidate_pending("마지막 브라우저 연결이 종료되어 예약을 취소했습니다.")
-            self.jobs.stop_monitor()
-            try:
-                self.jobs.claim_shutdown()
-            except Busy:
-                # A running operation owns the device until it has saved its result.
-                self._close_after = time.monotonic() + 0.5
-                return
-            self._stopping = True
-        # BaseServer.shutdown() must be called outside the serve_forever thread.
-        threading.Thread(target=self.shutdown, daemon=True).start()
+            elif time.monotonic() >= self._close_after:
+                self.jobs.invalidate_pending("마지막 브라우저 연결이 종료되어 예약을 취소했습니다.")
+                self.jobs.stop_monitor()
+                try:
+                    self.jobs.claim_shutdown()
+                except Busy:
+                    # A running operation owns the device until it has saved its result.
+                    self._close_after = time.monotonic() + 0.5
+                else:
+                    self._stopping = True
+                    shutdown = True
+                    shutdown_reason = self._close_reason
+        if serving:
+            self.lifecycle("serving")
+        if shutdown:
+            self.lifecycle("automatic_shutdown", reason=shutdown_reason, active_browsers=0)
+            # BaseServer.shutdown() must be called outside the serve_forever thread.
+            threading.Thread(target=self.shutdown, daemon=True).start()
 
     def server_close(self):
         with self._browser_lock:
@@ -669,6 +730,7 @@ class LocalServer(ThreadingHTTPServer):
                 with suppress(OSError):
                     connection.shutdown(socket.SHUT_RDWR)
         super().server_close()
+        self.lifecycle("stopped")
 
     def handle_error(self, request, client_address):
         pass  # Browser navigation may close an in-flight request.
@@ -735,6 +797,7 @@ def start(directory, port, no_browser, *, startup_ready=None):
             from localweb.sharing import Sharing
 
             server.product = product
+            server._lifecycle_directory = directory if product else None
             server.jobs = Jobs(directory)
             server.sharing = Sharing(server, directory)
             server.launch, server.cookie, server.token = (
