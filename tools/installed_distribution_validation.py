@@ -248,6 +248,8 @@ def _safe_crashpad_value(key: str, value: str | None) -> str | None:
             "desktop",
             "appcontainer",
             "crash",
+            "launch",
+            "result",
         )
     ):
         return None
@@ -302,10 +304,10 @@ def _summarize_single_minidump(path: Path) -> dict[str, object]:
                 k = _safe_crashpad_key(raw_k)
                 if not k:
                     return
-                if len(keys) < 48:
+                if len(keys) < 96:
                     keys.add(k)
                 v = _safe_crashpad_value(k, raw_v)
-                if v is not None and len(safe_values) < 24:
+                if v is not None and len(safe_values) < 48:
                     safe_values[k] = v
 
             def read_simple_dict(dict_rva: int, dict_size: int) -> None:
@@ -316,7 +318,7 @@ def _summarize_single_minidump(path: Path) -> dict[str, object]:
                 if len(raw_count) < 4:
                     return
                 (count,) = struct.unpack("<I", raw_count)
-                count = min(count, 128)
+                count = min(count, 256)
                 if dict_rva + 4 + count * 8 > size:
                     return
                 pairs = stream.read(count * 8)
@@ -352,26 +354,18 @@ def _summarize_single_minidump(path: Path) -> dict[str, object]:
                                     raw_acount = stream.read(4)
                                     if len(raw_acount) == 4:
                                         (acount,) = struct.unpack("<I", raw_acount)
-                                        acount = min(acount, 128)
-                                        if ao_rva + 4 + acount * 16 <= size:
-                                            ann_bytes = stream.read(acount * 16)
-                                            for aidx in range(0, len(ann_bytes), 16):
-                                                n_rva, a_type, _res, v_size, v_rva = (
-                                                    struct.unpack_from("<IHHII", ann_bytes, aidx)
+                                        acount = min(acount, 256)
+                                        if ao_rva + 4 + acount * 12 <= size:
+                                            ann_bytes = stream.read(acount * 12)
+                                            for aidx in range(0, len(ann_bytes), 12):
+                                                n_rva, a_type, _res, v_rva = struct.unpack_from(
+                                                    "<IHHI", ann_bytes, aidx
                                                 )
                                                 name = _read_minidump_utf8(stream, size, n_rva)
                                                 val = None
-                                                if (
-                                                    a_type == 1
-                                                    and 0 < v_size <= 256
-                                                    and v_rva + v_size <= size
-                                                ):
-                                                    stream.seek(v_rva)
-                                                    val = (
-                                                        stream.read(v_size)
-                                                        .rstrip(b"\x00")
-                                                        .decode("utf-8", errors="replace")
-                                                    )
+                                                if a_type == 1:
+                                                    raw = _read_minidump_utf8(stream, size, v_rva)
+                                                    val = raw.rstrip("\x00") if raw else None
                                                 record_kv(name, val)
             entry["status"] = "ok"
             entry["annotation_keys"] = sorted(keys)

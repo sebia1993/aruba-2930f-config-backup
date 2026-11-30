@@ -276,12 +276,10 @@ def test_minidump_crashpad_summary_allowlists_keys_and_drops_pii(tmp_path):
     )
     simp_size = len(buf) - simp_rva
 
-    # Module annotation_objects
-    k_mod_err = write_utf8("sandbox_last_error")
-    v_mod_err_rva = len(buf)
-    buf.extend(b"5\x00")
+    # Module annotation_objects (12-byte MinidumpAnnotation entries: name RVA, type, reserved, value RVA)
+    k_mod_err, v_mod_err = write_utf8("sandbox_last_error"), write_utf8("5")
     ao_rva = len(buf)
-    buf.extend(struct.pack("<I", 1) + struct.pack("<IHHII", k_mod_err, 1, 0, 2, v_mod_err_rva))
+    buf.extend(struct.pack("<I", 1) + struct.pack("<IHHI", k_mod_err, 1, 0, v_mod_err))
     ao_size = len(buf) - ao_rva
     mod_info_rva = len(buf)
     buf.extend(struct.pack("<IIIIIII", 1, 0, 0, 0, 0, ao_size, ao_rva))
