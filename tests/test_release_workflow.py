@@ -167,7 +167,7 @@ def test_workflows_pin_node24_actions_to_reviewed_commits() -> None:
     assert uses == {
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": 3,
         "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97": 3,
-        "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a": 5,
+        "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a": 6,
         "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c": 2,
     }
 
@@ -296,6 +296,28 @@ def test_local_web_release_uses_the_verified_main_build_only_on_explicit_request
     assert upload["with"]["if-no-files-found"] == "error"
     assert upload["with"]["path"] == "${{ runner.temp }}/local-web-release/*"
     assert download["uses"].startswith("actions/download-artifact@")
+
+    (comparison,) = [step for step in build if step.get("id") == "comparison_evidence"]
+    (diagnostic_upload,) = [
+        step
+        for step in build
+        if step.get("with", {}).get("name") == "Aruba2930F-independent-comparison-unverified"
+    ]
+    assert lifecycle["id"] == "distribution_lifecycle"
+    assert comparison["if"] == "failure() && steps.distribution_lifecycle.outcome == 'failure'"
+    assert diagnostic_upload["if"] == "failure() && steps.comparison_evidence.outcome == 'success'"
+    assert build.index(lifecycle) < build.index(comparison) < build.index(diagnostic_upload)
+    assert build.index(diagnostic_upload) < build.index(upload)
+    assert diagnostic_upload["with"]["path"] == "${{ runner.temp }}/distribution-comparison/"
+    assert diagnostic_upload["with"]["if-no-files-found"] == "error"
+    assert "prepare_distribution_comparison.py" in comparison["run"]
+    assert "git rev-parse HEAD" in comparison["run"]
+    assert "continue-on-error" not in lifecycle
+    assert "continue-on-error" not in comparison
+    assert all(
+        step.get("with", {}).get("name") != "Aruba2930F-independent-comparison-unverified"
+        for step in publish["steps"]
+    )
 
     requested = (
         "github.event_name == 'push' && github.ref == 'refs/heads/main' && "

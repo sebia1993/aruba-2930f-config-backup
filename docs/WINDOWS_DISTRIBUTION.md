@@ -370,6 +370,41 @@ CI639의 실제 증거에서는 시작 이벤트 53건, 종료 이벤트 0건이
 기존 필수 CI 실패를 통과 처리하거나 릴리스 정책을 변경하지 않는다.
 이 환경이 확보되지 않으면 해당 비교는 미실행으로 명시한다.
 
+CI652에서도 독립 페이지의 JavaScript callback 실패가 재현되었다. WMI 시작
+51건은 보존되었지만 종료 이벤트 집계 자체가 비어 있어 추가 필터 보완으로
+원인이 밝혀지지 않았다. 같은 호스트의 진단 반복 대신 실패 시 정확한 세 EXE의
+독립 비교 검증 자료를 보존한다. 기존 실패 artifact에는 현재 EXE만 포함되므로
+이전/다음 합성 fixture를 같은 빌드로 비교하기 어려웠다.
+
+lifecycle 실패 뒤에만 별도 Actions artifact
+`Aruba2930F-independent-comparison-unverified`를 생성한다. 세 빌드의 소스 SHA,
+공통 원본 ZIP 해시, 제품 ID, 버전 순서, fixture 표시 및 EXE/sidecar SHA-256을
+대조하고, 각 EXE와 메타데이터, 검증기와 제품 설정을 별도 폴더에 복사한다.
+`comparison-manifest.json`에는 11개 파일의 SHA-256을 기록한다.
+이 자료는 공식 릴리스나 성공 receipt가 아니며 게시 작업의 입력에 포함되지 않는다.
+검증 실패를 성공으로 변경하지 않으며 기존 lifecycle/게시 게이트를 유지한다.
+
+독립 시험 시 실제 Actions archive SHA-256과 manifest의 소스 SHA 및 각 파일의
+해시를 먼저 대조한다. 별도 폐기 가능한 Windows 11 x64 VM에서 이름이
+`A2930Fixture` 뒤에 8자리 소문자 16진수가 붙은 새 로컬 비관리자 계정으로
+직접 로그인한다. 검증 도구용 Python 3.14 x64만 준비한다(사용자 제품 설치에는
+Python이 필요하지 않다). 압축을 푼 폴더에서 일반 권한 PowerShell로 실행한다.
+
+```powershell
+$manifest = Get-Content -LiteralPath comparison-manifest.json -Raw | ConvertFrom-Json
+foreach ($entry in $manifest.files.PSObject.Properties) {
+    if ((Get-FileHash -LiteralPath $entry.Name -Algorithm SHA256).Hash -ine $entry.Value) {
+        throw 'Comparison evidence checksum mismatch.'
+    }
+}
+$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+py -3.14 installed_distribution_validation.py --fixture-account --expected-user $env:USERNAME --expected-session $session --expected-desktop 'WinSta0\Default' --installer current/Aruba2930F.exe --previous previous/Aruba2930F.exe --newer newer/Aruba2930F.exe --product windows-product.json --output comparison-receipt.json
+```
+
+실제 계정/프로필, 제품 종류(Windows 11 client), 세 EXE SHA-256, 단계별 결과를
+기록한다. VM의 성공 또는 실패는 호스트 CI와 별도 비교 근거일 뿐이며 자동
+릴리스 차단을 해제하지 않는다. 실제 운영 PC/장비/데이터에는 이 시험을 수행하지 않는다.
+
 ### 사용자 Windows 11 PC에서 확인할 항목
 
 1. Python이 없는 표준 사용자 계정에서 EXE 더블클릭으로 설치·앱 열기.

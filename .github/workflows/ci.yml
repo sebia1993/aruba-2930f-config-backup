@@ -215,6 +215,7 @@ jobs:
           Copy-Item -Path (Join-Path $current '*') -Destination $release
 
       - name: Validate final EXE using a disposable standard user
+        id: distribution_lifecycle
         shell: pwsh
         run: |
           ./tools/hosted_standard_user_validation.ps1 `
@@ -230,6 +231,25 @@ jobs:
           name: Aruba2930F-windows-distribution-ci
           path: ${{ runner.temp }}/local-web-release/*
           if-no-files-found: warn
+          retention-days: 7
+
+      - name: Prepare independent Windows VM comparison evidence
+        id: comparison_evidence
+        if: failure() && steps.distribution_lifecycle.outcome == 'failure'
+        shell: pwsh
+        run: |
+          $commit = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Could not determine checkout SHA.' }
+          python tools/prepare_distribution_comparison.py --build-root $env:RUNNER_TEMP --source-root $PWD.Path --output (Join-Path $env:RUNNER_TEMP 'distribution-comparison') --source-commit $commit
+          if ($LASTEXITCODE -ne 0) { throw 'Comparison evidence preparation failed.' }
+
+      - name: Retain independent Windows VM comparison evidence
+        if: failure() && steps.comparison_evidence.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Aruba2930F-independent-comparison-unverified
+          path: ${{ runner.temp }}/distribution-comparison/
+          if-no-files-found: error
           retention-days: 7
 
       - name: Upload verified release inputs
