@@ -278,7 +278,7 @@ public static class ArubaDistributionFixtureLogon {
 '@
 
     $password = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aA1!') -AsPlainText -Force
-    $user = New-LocalUser -Name $name -Password $password -Description 'Disposable Aruba2930F distribution qualification fixture'
+    $user = New-LocalUser -Name $name -Password $password -Description 'Aruba2930F EXE test account'
     $created = $true
     $sid = $user.SID.Value
     $users = Get-LocalGroup -SID 'S-1-5-32-545'
