@@ -16,6 +16,7 @@ import os
 import platform
 import re
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -119,6 +120,55 @@ def browser_title_class(title, expected):
     ):
         return "edge_welcome"
     return "other"
+
+
+def minidump_exception_codes(reports_dir: Path, limit: int = 8) -> list[str]:
+    """Read only 32-bit ExceptionCode hex values from Crashpad MDMP files; never read strings/PII."""
+    if not reports_dir.is_dir():
+        return []
+    codes: list[str] = []
+    candidates = sorted(
+        (entry for entry in reports_dir.iterdir() if entry.suffix.casefold() == ".dmp"),
+        key=lambda entry: entry.name,
+    )[:limit]
+    for path in candidates:
+        try:
+            size = path.stat().st_size
+            if size < 32 or size > 64 * 1024 * 1024:
+                codes.append("invalid_size")
+                continue
+            with path.open("rb") as stream:
+                header = stream.read(16)
+                if len(header) < 16:
+                    codes.append("truncated")
+                    continue
+                signature, _version, num_streams, directory_rva = struct.unpack("<4sIII", header)
+                if (
+                    signature != b"MDMP"
+                    or num_streams > 256
+                    or directory_rva + num_streams * 12 > size
+                ):
+                    codes.append("invalid_header")
+                    continue
+                stream.seek(directory_rva)
+                directory = stream.read(num_streams * 12)
+                if len(directory) < num_streams * 12:
+                    codes.append("truncated")
+                    continue
+                found = "no_exception_stream"
+                for offset in range(0, len(directory), 12):
+                    stream_type, data_size, rva = struct.unpack_from("<III", directory, offset)
+                    if stream_type == 6 and data_size >= 16 and rva + 16 <= size:
+                        stream.seek(rva)
+                        exc_header = stream.read(16)
+                        if len(exc_header) == 16:
+                            _tid, _align, exc_code, _flags = struct.unpack("<IIII", exc_header)
+                            found = f"0x{exc_code:08X}"
+                        break
+                codes.append(found)
+        except OSError:
+            codes.append("unreadable")
+    return codes
 
 
 def edge_argument_evidence(arguments, executable, expected_executable, profile, app_url):
@@ -1650,6 +1700,7 @@ class Trial:
                     if reports.is_dir()
                     else 0
                 )
+                sample["crashpad_exception_codes"] = minidump_exception_codes(reports)
                 sample["profile_default_dir_exists"] = (self.browser_profile / "Default").is_dir()
             except Exception as error:
                 sample["window_inspection_error"] = diagnostic_error(error)

@@ -220,3 +220,28 @@ def test_visible_window_requires_original_backend_to_still_be_healthy(tmp_path, 
         with pytest.raises(RuntimeError, match="original healthy backend"):
             trial.running("1.35.0")
     assert trial.server.call_count == 2
+
+
+def test_minidump_exception_codes_extracts_only_hex_codes(tmp_path):
+    import struct
+
+    assert fixture.minidump_exception_codes(tmp_path / "missing") == []
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    # 1. Valid MDMP with ExceptionStream (type 6) carrying 0x80000003 and embedded secret text
+    header = struct.pack("<4sIIIIIQ", b"MDMP", 0xA793, 1, 32, 0, 0, 0)
+    assert len(header) == 32
+    directory = struct.pack("<III", 6, 16, 44)
+    exc_stream = struct.pack("<IIII", 1234, 0, 0x80000003, 0)
+    (reports / "a-valid.dmp").write_bytes(header + directory + exc_stream + b"synthetic-private")
+    # 2. Valid MDMP without ExceptionStream (only stream type 3)
+    directory_no_exc = struct.pack("<III", 3, 4, 44)
+    (reports / "b-noexc.dmp").write_bytes(header + directory_no_exc + b"\x00" * 16)
+    # 3. Invalid header
+    (reports / "c-bad.dmp").write_bytes(b"NOPE" + b"\x00" * 40)
+    # 4. Non-.dmp file ignored
+    (reports / "d-ignore.txt").write_text("synthetic-private", encoding="utf-8")
+
+    codes = fixture.minidump_exception_codes(reports)
+    assert codes == ["0x80000003", "no_exception_stream", "invalid_header"]
+    assert "synthetic-private" not in json.dumps(codes)

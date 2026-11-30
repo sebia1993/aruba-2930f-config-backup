@@ -253,8 +253,9 @@ Windows Server 2025 기반 CI는 실제 Windows 11 클라이언트 시험을 대
 강제 종료하지 않는다. 본 시험과 실패 후 진단 로그온의 신원 증거도 분리한다.
 
 세션 이름 공간은 기존의
-`\Sessions\<현재 세션>\BaseNamedObjects`와
-`\Sessions\<현재 세션>\AppContainerNamedObjects`(Edge 렌더러 AppContainer 지원)만
+`\Sessions\<현재 세션>\BaseNamedObjects`,
+`\Sessions\<현재 세션>\AppContainerNamedObjects`(Edge 렌더러 AppContainer 지원),
+`\Sessions\<현재 세션>\Windows\WindowStations`(Edge 샌드박스 대체 WindowStation 생성 지원)만
 사용하며 조회·탐색·객체 및 하위 디렉터리 생성의 네 가지 디렉터리 권한 `0xF`만
 부여한다. 이는 보안 변경·소유권 변경·삭제 권한을 포함하는 `DIRECTORY_ALL_ACCESS`가
 아니다. 전체 시스템 이름 공간이나 제품 잠금 객체의 ACL은 변경하지 않고 관리자 권한
@@ -301,7 +302,8 @@ Win32 mutex 동작이 모두 성공해야 환경 준비를 통과시킨다. 실�
 그대로 유지한다.
 
 최종 EXE 시험의 창 대기는 시작 직후와 제한된 간격에 서버 health, 실제 소유 창의
-제목 분류·실행 파일·전용 프로필·실행 인수 일치 여부, Crashpad 덤프 개수, 호스트 측
+제목 분류·실행 파일·전용 프로필·실행 인수 일치 여부, Crashpad 덤프 개수 및 MDMP
+`ExceptionStream`의 32비트 예외 코드(문자열·경로 미수집), 호스트 측
 `Win32_ProcessStopTrace`의 Edge 종료 코드(최대 64건)를 나눠 관측한다. 원문 명령줄과
 인증 URL·창 제목 텍스트는 비교/분류에만 사용하고 receipt에는 불리언·정수·고정 분류만
 남긴다. Edge 자식 프로세스 종류도 정해진 분류로만 기록한다. 이 진단은 실제 창 판정이나
