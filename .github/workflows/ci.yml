@@ -319,6 +319,7 @@ jobs:
             -Installer (Join-Path $verified 'current/Aruba2930F.exe') `
             -Previous (Join-Path $verified 'previous/Aruba2930F.exe') `
             -Newer (Join-Path $verified 'newer/Aruba2930F.exe') `
+            -Server2022Comparison `
             -Output (Join-Path $env:RUNNER_TEMP 'server-2022-comparison/diagnostic-receipt.json')
       - name: Retain diagnostic receipt only
         if: always()

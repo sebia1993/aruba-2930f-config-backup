@@ -400,6 +400,9 @@ def test_server_2022_comparison_never_replaces_the_required_gate() -> None:
     for label in ("current", "previous", "newer"):
         assert f"(Join-Path $verified '{label}/Aruba2930F.exe')" in trial["run"]
     assert "-AllowNonHostedFixture" not in trial["run"]
+    assert "-Server2022Comparison" in trial["run"]
+    assert "-Server2022Comparison" not in str(primary)
+    assert "-Server2022Comparison" not in str(jobs["publish-local-web"])
     assert "continue-on-error" not in trial
     assert receipt["with"]["name"] == "Aruba2930F-server-2022-comparison-diagnostic"
     assert receipt["if"] == "always()"

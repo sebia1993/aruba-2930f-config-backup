@@ -393,3 +393,60 @@ $invalidSid = Convert-FixtureEdgeTraceEvent $item $expected 2 'start' $startCoun
         "missing_exit_status": 1,
     }
     assert "synthetic-private" not in completed.stdout
+
+
+@pytest.mark.parametrize(
+    "build,product_type,bits,machine,comparison,allowed",
+    [
+        (20348, 3, 64, "AMD64", False, False),
+        (20348, 3, 64, "AMD64", True, True),
+        (20348, 1, 64, "AMD64", True, False),
+        (20348, 2, 64, "AMD64", True, False),
+        (20348, 3, 32, "AMD64", True, False),
+        (20348, 3, 64, "ARM64", True, False),
+        (26100, 3, 64, "AMD64", True, False),
+        (26100, 3, 64, "AMD64", False, True),
+        (22000, 1, 64, "AMD64", False, True),
+        (26100, 3, 32, "AMD64", False, False),
+    ],
+)
+def test_fixture_windows_comparison_is_exact(
+    build, product_type, bits, machine, comparison, allowed
+):
+    if allowed:
+        fixture.validate_fixture_windows(build, product_type, bits, machine, comparison=comparison)
+    else:
+        with pytest.raises(RuntimeError):
+            fixture.validate_fixture_windows(
+                build, product_type, bits, machine, comparison=comparison
+            )
+
+
+@pytest.mark.parametrize("comparison", [False, True])
+def test_comparison_receipt_is_not_release_qualification(comparison, tmp_path, monkeypatch):
+    trial = fixture.Trial(
+        SimpleNamespace(
+            output=tmp_path / "receipt.json", diagnostics_only=False, server_2022_comparison=comparison
+        )
+    )
+    monkeypatch.setattr(trial, "run", trial.complete)
+    assert trial.execute() == 0
+    assert trial.record["passed"] is (not comparison)
+    assert trial.record["ok"] is (not comparison)
+    assert trial.record.get("comparison_passed", False) is comparison
+
+
+def test_failed_comparison_remains_failed(tmp_path, monkeypatch):
+    trial = fixture.Trial(
+        SimpleNamespace(
+            output=tmp_path / "receipt.json", diagnostics_only=False, server_2022_comparison=True
+        )
+    )
+
+    def fail():
+        raise RuntimeError("synthetic failure")
+
+    monkeypatch.setattr(trial, "run", fail)
+    assert trial.execute() == 1
+    assert not trial.record["comparison_passed"]
+    assert not trial.record["passed"]

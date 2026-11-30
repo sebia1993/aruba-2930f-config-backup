@@ -1262,6 +1262,15 @@ class Windows:
             self.kernel.CloseHandle(process)
 
 
+def validate_fixture_windows(build, product_type, process_bits, machine, *, comparison=False):
+    """Only the explicitly separate Server 2022 diagnostic may use build 20348."""
+    if comparison:
+        if (build, product_type, process_bits, machine.upper()) != (20348, 3, 64, "AMD64"):
+            raise RuntimeError("Server 2022 comparison requires the x64 Server 2022 host")
+    elif process_bits != 64 or build < 22000:
+        raise RuntimeError("The fixture requires a 64-bit Windows 11-compatible build")
+
+
 class Trial:
     def __init__(self, args):
         self.args = args
@@ -1274,6 +1283,10 @@ class Trial:
             "checks": {},
             "executions": [],
         }
+        if getattr(args, "server_2022_comparison", False):
+            self.record["scope"] = "Server 2022 comparison only; not release qualification"
+            self.record["server_2022_comparison"] = True
+            self.record["comparison_passed"] = False
         self.phase = "preflight"
         self.win = None
         self.ready_for_cleanup = False
@@ -1981,8 +1994,13 @@ class Trial:
             "machine": platform.machine(),
             "is_windows_11_client": os_version.product_type == 1 and os_version.build >= 22000,
         }
-        if ctypes.sizeof(ctypes.c_void_p) != 8 or os_version.build < 22000:
-            raise RuntimeError("The fixture requires a 64-bit Windows 11-compatible build")
+        validate_fixture_windows(
+            os_version.build,
+            os_version.product_type,
+            self.record["windows"]["process_bits"],
+            self.record["windows"]["machine"],
+            comparison=self.record.get("server_2022_comparison", False),
+        )
         self.product = json.loads(self.args.product.read_text(encoding="utf-8-sig"))
         self.win.application_title = self.product["windowTitle"]
         for key in ("installSubdir", "dataSubdir", "applicationExe"):
@@ -2243,8 +2261,14 @@ class Trial:
         for label, expected in artifacts.items():
             if digest(getattr(self.args, label)) != expected["sha256"]:
                 raise RuntimeError("A public EXE fixture changed during qualification")
-        self.record["ok"] = True
-        self.record["passed"] = True
+        self.complete()
+
+    def complete(self):
+        if self.record.get("server_2022_comparison"):
+            self.record["comparison_passed"] = True
+        else:
+            self.record["ok"] = True
+            self.record["passed"] = True
         self.record["phase"] = "complete"
 
     def diagnose_edge_rendering(self):
@@ -2367,6 +2391,8 @@ class Trial:
             atomic_json(self.args.output, self.record)
         if self.args.diagnostics_only:
             return 0 if self.record.get("diagnostic_capture_complete") else 1
+        if self.record.get("server_2022_comparison"):
+            return 0 if self.record["comparison_passed"] else 1
         return 0 if self.record["passed"] else 1
 
 
@@ -2385,6 +2411,7 @@ def main():
     parser.add_argument("--expected-desktop", required=True)
     parser.add_argument("--expected-session", type=int, required=True)
     parser.add_argument("--fixture-account", action="store_true")
+    parser.add_argument("--server-2022-comparison", action="store_true")
     parser.add_argument(
         "--diagnostics-only",
         action="store_true",

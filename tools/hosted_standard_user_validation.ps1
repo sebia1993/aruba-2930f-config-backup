@@ -7,13 +7,17 @@ param(
     [Parameter(Mandatory)][string]$Output,
     [string]$Product = (Join-Path $PSScriptRoot '..\packaging\windows-product.json'),
     [ValidateRange(120,1800)][int]$TimeoutSeconds = 900,
-    [switch]$AllowNonHostedFixture
+    [switch]$AllowNonHostedFixture,
+    [switch]$Server2022Comparison
 )
 
 $ErrorActionPreference = 'Stop'
 $hosted = $env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted'
 if (!$hosted -and !$AllowNonHostedFixture) {
     throw 'This fixture creates a disposable Windows account. Use an ephemeral GitHub-hosted Actions runner, or explicitly opt in with -AllowNonHostedFixture on a disposable Windows test machine.'
+}
+if ($Server2022Comparison -and !$hosted) {
+    throw 'Server 2022 comparison is only supported by the disposable hosted diagnostic job.'
 }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -741,6 +745,7 @@ public static class ArubaDistributionFixtureLogon {
                    '--expected-user', $name, '--expected-desktop', $desktopLease.DesktopName,
                    '--expected-session', $namespaceLease.SessionId.ToString([Globalization.CultureInfo]::InvariantCulture),
                    '--fixture-account')
+    if ($Server2022Comparison) { $arguments += '--server-2022-comparison' }
     foreach ($argument in $arguments) {
         # These arguments are files or fixed switches; Windows file names cannot
         # contain quotes, and no argument here ends with a directory separator.
@@ -769,7 +774,15 @@ public static class ArubaDistributionFixtureLogon {
         throw "No standard-user lifecycle evidence was produced (exit $exitCode)"
     }
     $result = Get-Content -LiteralPath $receipt -Raw -Encoding utf8 | ConvertFrom-Json
-    if ($exitCode -ne 0 -or !$result.ok -or !$result.passed) {
+    $trialPassed = if ($Server2022Comparison) {
+        $result.server_2022_comparison -eq $true -and $result.comparison_passed -eq $true -and
+            $result.ok -eq $false -and $result.passed -eq $false -and
+            $result.windows.build -eq 20348 -and $result.windows.product_type -eq 3 -and
+            $result.windows.process_bits -eq 64 -and $result.windows.machine -ieq 'AMD64'
+    } else {
+        $result.server_2022_comparison -ne $true -and $result.ok -eq $true -and $result.passed -eq $true
+    }
+    if ($exitCode -ne 0 -or !$trialPassed) {
         # Preserve the actual product failure before checking missing later
         # phases; the full redacted cause and snapshot stay in the receipt.
         throw "Standard-user lifecycle failed in phase $($result.phase), fixture exit $exitCode, failure type $($result.failure.type)."
@@ -821,7 +834,7 @@ public static class ArubaDistributionFixtureLogon {
             throw "The initial $mutex mutex was not confirmed absent under the fixture token."
         }
     }
-    if ($exitCode -ne 0 -or !$result.ok -or !$result.passed -or
+    if ($exitCode -ne 0 -or !$trialPassed -or
         $result.installer_sha256 -cne $expectedHashes.installer -or
         $result.identity.sid -cne $sid -or $result.identity.token_elevated -or
         $result.identity.token_session_id -ne $namespaceLease.SessionId -or
@@ -832,7 +845,11 @@ public static class ArubaDistributionFixtureLogon {
         @($result.unresolved_fixture_processes).Count -ne 0) {
         throw "Standard-user lifecycle qualification failed in phase $($result.phase)"
     }
-    Write-Host "Final EXE lifecycle passed under an actual standard-user token; Windows product type $($result.windows.product_type), build $($result.windows.build)."
+    if ($Server2022Comparison) {
+        Write-Host 'Server 2022 diagnostic lifecycle passed; not release qualification.'
+    } else {
+        Write-Host "Final EXE lifecycle passed under an actual standard-user token; Windows product type $($result.windows.product_type), build $($result.windows.build)."
+    }
 } catch {
     $hostFailure = $_.Exception.Message
 } finally {
@@ -1007,6 +1024,13 @@ public static class ArubaDistributionFixtureLogon {
         $final.ok = $false
         $final.passed = $false
         $final.host_failure = $hostFailure
+    }
+    if ($Server2022Comparison) {
+        $final.server_2022_comparison = $true
+        $final.scope = 'Server 2022 comparison only; not release qualification'
+        $final.ok = $false
+        $final.passed = $false
+        if ($hostFailure) { $final.comparison_passed = $false }
     }
     $final | ConvertTo-Json -Depth 24 | Set-Content -LiteralPath $outputPath -Encoding utf8
 }

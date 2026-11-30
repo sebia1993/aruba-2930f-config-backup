@@ -414,6 +414,15 @@ py -3.14 installed_distribution_validation.py --fixture-account --expected-user 
 대조한 뒤 기존 표준 사용자 검증기를 그대로 실행한다. 새 EXE를 빌드하지 않는다.
 두 환경의 OS build, Edge 실행 및 단계별 receipt를 비교할 수 있다.
 
+CI의 첫 2022 비교는 기존 검증기의 build 22000 하한에 의해 실제 EXE 실행 전
+preflight에서 실패했다. 비교 job에서만 `-Server2022Comparison`을 명시하여
+검증기가 build 20348, Server product type 3, AMD64 64-bit인 경우에만 같은
+16단계 시험을 실행하도록 한다. 기존 2025/Windows 11 기본 경로는 이전 하한을
+그대로 유지한다. 비교 receipt는 `server_2022_comparison: true`로 구분하고
+모든 시험과 host 검증이 성공할 때만 `comparison_passed: true`를 기록한다.
+비교 결과의 `ok` 및 `passed`는 성공 시에도 false로 유지하여 정식 합격 증거와
+혼동하지 않는다. 실제 Windows 11 사용자 검증은 여전히 별도 미수행이다.
+
 2022 진단 결과는 실제 Windows 11 client 검증이나 Windows Server 2025 필수 게이트의
 대체가 아니다. 별도 진단 artifact는 릴리스 입력에 연결하지 않는다. 성공하더라도
 기존 실패를 통과로 변경하지 않는다. 실패 시 동일 환경을 반복 실행하지 않고 차이를 분석한다.
