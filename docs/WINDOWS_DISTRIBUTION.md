@@ -226,6 +226,19 @@ v2.7에 따라 정확한 최종 후보의 필수 검증과 병합 정책을 충�
 표준 사용자 여부를 보관한다. 실패한 검증도 결과 파일을 남기고 게시를 차단한다.
 Windows Server 2025 기반 CI는 실제 Windows 11 클라이언트 시험을 대신하지 않는다.
 
+호스트의 기존 데스크톱에서 새 표준 계정을 실행하는 CI는 해당 시험 계정의 SID에만
+GUI 및 세션 이름 공간 접근을 임시로 준비한다. 세션 이름 공간은 기존의
+`\Sessions\<현재 세션>\BaseNamedObjects`만 사용하며 조회·탐색·객체 생성 권한
+`0x7`만 부여한다. 전체 시스템 이름 공간이나 제품 잠금 객체의 ACL은 변경하지
+않고 관리자 권한 토큰으로 앱을 실행하지 않는다. 같은 시험 토큰에서 임의 이름의
+mutex 생성·열기·닫기·소멸과 기존 제품 mutex 부재를 먼저 확인한다. 준비 실패나
+원래 GUI/이름 공간 DACL의 복원 검증 실패는 배포 검증 실패다. 이 처리는 CI 시험
+환경에만 있으며 사용자 설치 프로그램에는 포함하지 않는다.
+
+참고: [Windows 객체 디렉터리 접근 권한](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntopendirectoryobject),
+[커널 객체 보안 정보 읽기](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getkernelobjectsecurity),
+[커널 객체 보안 정보 설정](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-setkernelobjectsecurity).
+
 런처는 데이터 폴더의 `logs`에 단계·설치 상태·검증된 버전·종료 코드와 예외
 종류/HResult를 남긴다. 명령줄 인수·장비 인증 정보·브라우저 실행 토큰은 기록하지
 않는다. 내장 설치 프로그램의 로그도 같은 폴더에 저장한다. 런처 로그 쓰기 실패는

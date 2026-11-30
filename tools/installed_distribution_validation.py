@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import closing
 from ctypes import wintypes
 from datetime import UTC, datetime
@@ -81,6 +82,27 @@ def diagnostic_error(error):
     }
 
 
+def single_ok_button_id(controls):
+    """Accept only a fully inspected, readable sole OK control in this product UI."""
+    if not controls or any(item.get("class") not in {"Static", "Button"} for item in controls):
+        return None
+    buttons = [item for item in controls if item["class"] == "Button"]
+    if len(buttons) != 1:
+        return None
+    button = buttons[0]
+    label = button.get("text")
+    if (
+        type(button.get("id")) is not int
+        or button["id"] not in {1, 2}
+        or button.get("text_read_timed_out_or_failed") is not False
+        or not isinstance(label, str)
+        or label.replace("&", "").strip().casefold() not in {"ok", "확인"}
+    ):
+        return None
+    # Native control IDs are observed independently of MessageBox's return enum.
+    return button["id"]
+
+
 def observed_file(path, root):
     """Read metadata only within a known fixture directory; never follow an escape."""
     value = {"path": diagnostic_text(str(path), 1024)}
@@ -133,6 +155,12 @@ class Windows:
         self.kernel.OpenProcess.restype = wintypes.HANDLE
         self.kernel.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
         self.kernel.OpenMutexW.restype = wintypes.HANDLE
+        self.kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        self.kernel.CreateMutexW.restype = wintypes.HANDLE
+        self.kernel.ProcessIdToSessionId.argtypes = [
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
         self.kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         self.kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
         self.kernel.QueryFullProcessImageNameW.argtypes = [
@@ -194,6 +222,7 @@ class Windows:
         self.user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         self.user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
         self.user.IsWindowVisible.argtypes = [wintypes.HWND]
+        self.user.IsWindowEnabled.argtypes = [wintypes.HWND]
         self.user.IsIconic.argtypes = [wintypes.HWND]
         self.user.IsWindow.argtypes = [wintypes.HWND]
         self.user.IsHungAppWindow.argtypes = [wintypes.HWND]
@@ -261,8 +290,6 @@ class Windows:
         if result < 0:
             # Fresh secondary-logon profiles can need explicit known-folder
             # initialization before the legacy shell-folder call succeeds.
-            import uuid
-
             identifiers = {
                 0x1C: "F1B32785-6FBA-4FCF-9D55-7B8E7F157091",
                 0x1A: "3EB685DB-65F9-4CF6-A03A-E3EF65729F3D",
@@ -293,7 +320,7 @@ class Windows:
                     ole.CoTaskMemFree(known)
         return Path(value.value).resolve(strict=True)
 
-    def identity(self, expected_user):
+    def identity(self, expected_user, expected_session):
         size = wintypes.DWORD(257)
         name = ctypes.create_unicode_buffer(size.value)
         if not self.advapi.GetUserNameW(name, ctypes.byref(size)):
@@ -317,6 +344,27 @@ class Windows:
             if elevated.value or self.shell.IsUserAnAdmin():
                 raise RuntimeError(
                     "Lifecycle trial must run with an unelevated standard-user token"
+                )
+            token_session, process_session = wintypes.DWORD(), wintypes.DWORD()
+            if not self.advapi.GetTokenInformation(
+                token,
+                12,  # TokenSessionId, queried independently from the process session.
+                ctypes.byref(token_session),
+                ctypes.sizeof(token_session),
+                ctypes.byref(returned),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not self.kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(process_session)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if (
+                expected_session <= 0
+                or token_session.value != expected_session
+                or process_session.value != expected_session
+            ):
+                raise RuntimeError(
+                    "Fixture token and process must match the granted nonzero session "
+                    f"(expected={expected_session}, token={token_session.value}, "
+                    f"process={process_session.value})"
                 )
             profile_value = ctypes.create_unicode_buffer(32768)
             size = wintypes.DWORD(len(profile_value))
@@ -362,6 +410,9 @@ class Windows:
                 "profile_matches_token": True,
                 "shell_folders_match_environment": True,
                 "profile": str(profile),
+                "token_session_id": token_session.value,
+                "process_session_id": process_session.value,
+                "expected_session_matches": True,
             },
             folders["LOCALAPPDATA"],
             programs,
@@ -438,6 +489,42 @@ class Windows:
         if ctypes.get_last_error() == 2:
             return False
         raise ctypes.WinError(ctypes.get_last_error())
+
+    def probe_local_mutex(self, name, record_step):
+        if not re.fullmatch(r"Local\\Aruba2930F\.FixtureProbe\.[0-9a-f]{32}", name):
+            raise RuntimeError("Namespace probe requires a fresh fixture-only Local mutex name")
+        created = opened = None
+        try:
+            if self.mutex_exists(name):
+                raise RuntimeError("Fresh namespace probe mutex unexpectedly already exists")
+            record_step("absent")
+            ctypes.set_last_error(0)
+            created = self.kernel.CreateMutexW(None, False, name)
+            error = ctypes.get_last_error()
+            if not created:
+                raise ctypes.WinError(error)
+            if error == 183:  # ERROR_ALREADY_EXISTS: never adopt somebody else's object.
+                raise RuntimeError("Namespace probe mutex collided during creation")
+            record_step("created")
+            opened = self.kernel.OpenMutexW(0x00100001, False, name)
+            if not opened:
+                raise ctypes.WinError(ctypes.get_last_error())
+            record_step("opened")
+            if not self.kernel.CloseHandle(opened):
+                raise ctypes.WinError(ctypes.get_last_error())
+            opened = None
+            if not self.kernel.CloseHandle(created):
+                raise ctypes.WinError(ctypes.get_last_error())
+            created = None
+            record_step("closed")
+            if self.mutex_exists(name):
+                raise RuntimeError("Namespace probe mutex remained after both handles closed")
+            record_step("absent")
+        finally:
+            if opened:
+                self.kernel.CloseHandle(opened)
+            if created:
+                self.kernel.CloseHandle(created)
 
     def profile_for_process(self, pid, ancestors=()):
         if pid in ancestors or len(ancestors) > 8:
@@ -653,22 +740,28 @@ class Windows:
             self.user.GetClassNameW(hwnd, kind, len(kind))
             self.user.GetWindowTextW(hwnd, text, len(text))
             controls = self.dialog_controls(hwnd)
+            button_id = single_ok_button_id(controls)
             if (
                 current_pid.value != pid
                 or not self.user.IsWindowVisible(hwnd)
                 or kind.value != "#32770"
                 or text.value != title
                 or self.image(pid) != executable
-                or [item["id"] for item in controls if item["class"] == "Button"] != [1]
-                or any(item["class"] not in {"Static", "Button"} for item in controls)
+                or button_id is None
             ):
                 raise RuntimeError("Product error dialog ownership or single-OK layout changed")
-            button = self.user.GetDlgItem(hwnd, 1)  # The native guard MessageBox's IDOK.
+            button = self.user.GetDlgItem(hwnd, button_id)
+            button_pid = wintypes.DWORD()
+            self.user.GetWindowThreadProcessId(button, ctypes.byref(button_pid))
             self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(current_pid))
             if (
                 not button
                 or current_pid.value != pid
-                or not self.user.PostMessageW(hwnd, 0x0111, 1, button)
+                or button_pid.value != pid
+                or not self.user.IsWindowVisible(button)
+                or not self.user.IsWindowEnabled(button)
+                or self.user.GetDlgCtrlID(button) != button_id
+                or not self.user.PostMessageW(hwnd, 0x0111, button_id, button)
             ):
                 raise RuntimeError(
                     "Could not acknowledge the installed application's own guard dialog"
@@ -680,7 +773,7 @@ class Windows:
             code = wintypes.DWORD()
             if not self.kernel.GetExitCodeProcess(process, ctypes.byref(code)):
                 raise ctypes.WinError(ctypes.get_last_error())
-            return code.value
+            return code.value, button_id
         finally:
             self.kernel.CloseHandle(process)
 
@@ -761,6 +854,48 @@ class Trial:
             except OSError as error:
                 result[key] = {"inspection_error": diagnostic_error(error)}
         return result
+
+    def namespace_preflight(self):
+        self.progress("namespace_preflight")
+        name = "Local\\Aruba2930F.FixtureProbe." + uuid.uuid4().hex
+        probe = {
+            "passed": False,
+            "expected_session_id": self.args.expected_session,
+            "token_session_id": self.record["identity"]["token_session_id"],
+            "process_session_id": self.record["identity"]["process_session_id"],
+            "local_mutex_name": name,
+            "local_mutex_cycle": [],
+            "product_mutexes_absent": {},
+        }
+        self.record["namespace_probe"] = probe
+        atomic_json(self.args.output, self.record)
+        started = time.monotonic()
+
+        def record_step(step):
+            probe["local_mutex_cycle"].append(step)
+            atomic_json(self.args.output, self.record)
+
+        try:
+            self.win.probe_local_mutex(name, record_step)
+            names = {
+                "app": self.product["appMutex"],
+                "maintenance": self.product["appMutex"] + ".Maintenance",
+                "download": self.product["downloadMutexPrefix"] + self.record["identity"]["sid"],
+            }
+            for key, mutex in names.items():
+                probe["checking_product_mutex"] = key
+                atomic_json(self.args.output, self.record)
+                absent = not self.win.mutex_exists(mutex)
+                probe["product_mutexes_absent"][key] = absent
+                if not absent:
+                    raise RuntimeError(
+                        "Pre-existing product mutex detected; fixture refused: " + key
+                    )
+            probe.pop("checking_product_mutex")
+            probe["passed"] = True
+        finally:
+            probe["elapsed_seconds"] = round(time.monotonic() - started, 6)
+            atomic_json(self.args.output, self.record)
 
     def installation_diagnostics(self):
         names = (
@@ -880,14 +1015,13 @@ class Trial:
                     controls = self.win.dialog_controls(dialog[0])
                     event["unexpected_product_dialog"] = {"hwnd": dialog[0], "controls": controls}
                     self.capture_diagnostics("unexpected_product_error_dialog")
-                    buttons = [item["id"] for item in controls if item["class"] == "Button"]
-                    if buttons == [1] and all(
-                        item["class"] in {"Static", "Button"} for item in controls
-                    ):
-                        event["dialog_acknowledged"] = True
-                        event["exit_code"] = self.win.dismiss_application_dialog(
-                            dialog, executable, self.product["productName"]
+                    if single_ok_button_id(controls) is not None:
+                        event["exit_code"], event["acknowledged_button_id"] = (
+                            self.win.dismiss_application_dialog(
+                                dialog, executable, self.product["productName"]
+                            )
                         )
+                        event["dialog_acknowledged"] = True
                     raise RuntimeError(
                         "The lifecycle executable displayed a product error dialog; "
                         f"exit code {event.get('exit_code', 'not observed')}"
@@ -1226,7 +1360,9 @@ class Trial:
                 "Use the Windows companion harness with its disposable fixture account"
             )
         self.win = Windows()
-        identity, local, programs = self.win.identity(self.args.expected_user)
+        identity, local, programs = self.win.identity(
+            self.args.expected_user, self.args.expected_session
+        )
         self.record["identity"] = identity
         self.record["gui"] = self.win.desktop_identity(self.args.expected_desktop)
         os_version = sys.getwindowsversion()
@@ -1289,6 +1425,7 @@ class Trial:
             raise RuntimeError("Transition fixtures must satisfy previous < current < newer")
         self.record["artifacts"] = artifacts
         self.record["installer_sha256"] = artifacts["installer"]["sha256"]
+        self.namespace_preflight()
         self.ready_for_cleanup = True
 
         self.progress("first_plain_install_and_automatic_launch")
@@ -1436,7 +1573,7 @@ class Trial:
             lambda: self.win.application_dialog(self.application, self.product["productName"]),
             timeout=30,
         )
-        guard_exit = self.win.dismiss_application_dialog(
+        guard_exit, guard_button = self.win.dismiss_application_dialog(
             dialog, self.application, self.product["productName"]
         )
         if (
@@ -1453,6 +1590,7 @@ class Trial:
             "interrupted_installation_blocks_shortcut",
             actual_shortcut_invoked=True,
             owned_guard_dialog_acknowledged=True,
+            acknowledged_button_id=guard_button,
             exit_code=guard_exit,
             server_not_started=True,
         )
@@ -1558,6 +1696,7 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--expected-user", required=True)
     parser.add_argument("--expected-desktop", required=True)
+    parser.add_argument("--expected-session", type=int, required=True)
     parser.add_argument("--fixture-account", action="store_true")
     parser.add_argument(
         "--diagnostics-only",

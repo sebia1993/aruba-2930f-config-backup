@@ -46,6 +46,8 @@ $exitCode = $null
 $sid = $null
 $desktopLease = $null
 $desktopAclRestored = $false
+$namespaceLease = $null
+$namespaceAclRestored = $false
 $expectedHashes = @{
     installer = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
     previous = (Get-FileHash -LiteralPath $previousPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -59,6 +61,7 @@ try {
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.AccessControl;
@@ -79,6 +82,18 @@ public static class ArubaDistributionFixtureLogon {
         public IntPtr process, thread;
         public uint pid, tid;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UnicodeString {
+        public ushort length, maximumLength;
+        public IntPtr buffer;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ObjectAttributes {
+        public uint length;
+        public IntPtr rootDirectory, objectName;
+        public uint attributes;
+        public IntPtr securityDescriptor, securityQualityOfService;
+    }
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateProcessWithLogonW(
@@ -98,6 +113,23 @@ public static class ArubaDistributionFixtureLogon {
     private static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentProcessId();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+    // Runtime-bound native entrypoint documented by Microsoft. If unavailable,
+    // the fixture fails; it never creates or falls back to another namespace.
+    [DllImport("ntdll.dll", ExactSpelling = true)]
+    private static extern int NtOpenDirectoryObject(out IntPtr directory, uint access, ref ObjectAttributes attributes);
+    [DllImport("ntdll.dll", ExactSpelling = true)]
+    private static extern uint RtlNtStatusToDosError(int status);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetKernelObjectSecurity(IntPtr handle, uint information, [Out] byte[] descriptor, uint length, out uint needed);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetKernelObjectSecurity(IntPtr handle, uint information, byte[] descriptor);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr GetProcessWindowStation();
     [DllImport("user32.dll", SetLastError = true)]
@@ -147,7 +179,7 @@ public static class ArubaDistributionFixtureLogon {
 
     private static byte[] AclBytes(byte[] descriptor) {
         RawAcl acl = new RawSecurityDescriptor(descriptor, 0).DiscretionaryAcl;
-        if (acl == null) throw new InvalidOperationException("A GUI object has an unrestricted NULL DACL; fixture refused");
+        if (acl == null) throw new InvalidOperationException("An object has an unrestricted NULL DACL; fixture refused");
         byte[] bytes = new byte[acl.BinaryLength];
         acl.GetBinaryForm(bytes, 0);
         return bytes;
@@ -159,10 +191,10 @@ public static class ArubaDistributionFixtureLogon {
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot write GUI DACL");
     }
 
-    private static void Grant(IntPtr handle, byte[] original, SecurityIdentifier sid, int access) {
+    private static byte[] WithFixtureAce(byte[] original, SecurityIdentifier sid, int access) {
         var descriptor = new RawSecurityDescriptor(original, 0);
         RawAcl acl = descriptor.DiscretionaryAcl;
-        if (acl == null) throw new InvalidOperationException("Cannot safely extend a NULL GUI DACL");
+        if (acl == null) throw new InvalidOperationException("Cannot safely extend a NULL DACL");
         int insertion = acl.Count;
         for (int index = 0; index < acl.Count; index++) {
             if ((acl[index].AceFlags & AceFlags.Inherited) != 0) { insertion = index; break; }
@@ -172,7 +204,166 @@ public static class ArubaDistributionFixtureLogon {
         acl.InsertAce(insertion, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, access, sid, false, null));
         byte[] updated = new byte[descriptor.BinaryLength];
         descriptor.GetBinaryForm(updated, 0);
-        WriteDacl(handle, updated);
+        return updated;
+    }
+
+    private static void Grant(IntPtr handle, byte[] original, SecurityIdentifier sid, int access) {
+        WriteDacl(handle, WithFixtureAce(original, sid, access));
+    }
+
+    private static uint CurrentInteractiveSession() {
+        uint session;
+        if (!ProcessIdToSessionId(GetCurrentProcessId(), out session))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot identify fixture host session");
+        if (session == 0 || session == UInt32.MaxValue)
+            throw new InvalidOperationException("Fixture requires a positive interactive session");
+        IntPtr station = GetProcessWindowStation();
+        if (!String.Equals(ObjectName(station), "WinSta0", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Fixture requires the interactive WinSta0 window station");
+        // USEROBJECTFLAGS is three DWORDs; WSF_VISIBLE is bit 0 of dwFlags.
+        IntPtr flags = Marshal.AllocHGlobal(12);
+        try {
+            uint needed;
+            if (!GetUserObjectInformationW(station, 1, flags, 12, out needed))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot inspect fixture window station flags");
+            if (needed != 12 || (Marshal.ReadInt32(flags, 8) & 1) == 0)
+                throw new InvalidOperationException("Fixture requires a visible interactive window station");
+        } finally { Marshal.FreeHGlobal(flags); }
+        return session;
+    }
+
+    private static IntPtr OpenSessionNamespace(uint session) {
+        if (session == 0 || session == UInt32.MaxValue)
+            throw new InvalidOperationException("Invalid fixture namespace session");
+        // The path is derived only from the verified current session. There is
+        // no caller-supplied path, Global fallback, or directory creation route.
+        string name = "\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture) + "\\BaseNamedObjects";
+        IntPtr text = Marshal.StringToHGlobalUni(name), unicode = IntPtr.Zero;
+        try {
+            var value = new UnicodeString();
+            value.length = checked((ushort)(name.Length * 2));
+            value.maximumLength = checked((ushort)(value.length + 2));
+            value.buffer = text;
+            unicode = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+            Marshal.StructureToPtr(value, unicode, false);
+            var attributes = new ObjectAttributes();
+            attributes.length = (uint)Marshal.SizeOf(typeof(ObjectAttributes));
+            attributes.objectName = unicode;
+            // RootDirectory and Attributes remain zero: exact absolute name,
+            // no case-insensitive lookup and no inherited handle.
+            IntPtr handle;
+            int status = NtOpenDirectoryObject(out handle, 0x00060000, ref attributes); // READ_CONTROL | WRITE_DAC
+            if (status != 0) {
+                if (handle != IntPtr.Zero) CloseHandle(handle);
+                throw new Win32Exception(unchecked((int)RtlNtStatusToDosError(status)), "Cannot open the current session namespace DACL");
+            }
+            if (handle == IntPtr.Zero) throw new InvalidOperationException("Session namespace handle is invalid");
+            return handle;
+        } finally {
+            if (unicode != IntPtr.Zero) Marshal.FreeHGlobal(unicode);
+            Marshal.FreeHGlobal(text);
+        }
+    }
+
+    private static byte[] ReadNamespaceDacl(IntPtr handle) {
+        uint needed;
+        bool read = GetKernelObjectSecurity(handle, 4, null, 0, out needed);
+        int error = Marshal.GetLastWin32Error();
+        if (!read && error != 122) throw new Win32Exception(error, "Cannot size session namespace DACL");
+        if (needed < 20 || needed > 1048576) throw new InvalidOperationException("Invalid namespace security descriptor size");
+        byte[] descriptor = new byte[needed];
+        if (!GetKernelObjectSecurity(handle, 4, descriptor, needed, out needed))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot read session namespace DACL");
+        return descriptor;
+    }
+
+    private static void WriteNamespaceDacl(IntPtr handle, byte[] descriptor) {
+        if (!SetKernelObjectSecurity(handle, 4, descriptor)) // DACL_SECURITY_INFORMATION only.
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot write session namespace DACL");
+    }
+
+    private static byte[] NativeDaclBytes(byte[] descriptor) {
+        // SECURITY_DESCRIPTOR_RELATIVE stores Control at +2 and the DACL's
+        // byte offset at +16. Compare the native ACL image, including its header
+        // and slack bytes; RawAcl serialization can normalize those bytes.
+        if (descriptor == null || descriptor.Length < 20 ||
+            (BitConverter.ToUInt16(descriptor, 2) & 0x8004) != 0x8004) // SELF_RELATIVE | DACL_PRESENT
+            throw new InvalidOperationException("Invalid self-relative namespace DACL descriptor");
+        uint offset = BitConverter.ToUInt32(descriptor, 16);
+        if (offset < 20 || offset > (uint)(descriptor.Length - 8))
+            throw new InvalidOperationException("Missing or invalid namespace DACL offset");
+        int start = (int)offset;
+        ushort size = BitConverter.ToUInt16(descriptor, start + 2); // ACL.AclSize
+        if (size < 8 || size > descriptor.Length - start)
+            throw new InvalidOperationException("Invalid native namespace DACL size");
+        byte[] bytes = new byte[size];
+        Buffer.BlockCopy(descriptor, start, bytes, 0, size);
+        return bytes;
+    }
+
+    private static void VerifyNamespaceDacl(IntPtr handle, byte[] expectedDescriptor) {
+        byte[] expected = NativeDaclBytes(expectedDescriptor), actual = NativeDaclBytes(ReadNamespaceDacl(handle));
+        if (expected.Length != actual.Length) throw new InvalidOperationException("Session namespace DACL size differs");
+        for (int index = 0; index < expected.Length; index++)
+            if (expected[index] != actual[index]) throw new InvalidOperationException("Session namespace DACL differs");
+    }
+
+    public sealed class NamespaceLease : IDisposable {
+        private IntPtr directory;
+        private byte[] original;
+        private SecurityIdentifier fixtureSid;
+        private bool changed;
+        public uint SessionId { get; private set; }
+        public string DirectoryName { get; private set; }
+        public bool Granted { get; private set; }
+        public bool Restored { get; private set; }
+        // Directory query, name lookup and named-object creation only. No ACE
+        // inheritance, subdirectory creation, ownership or DACL modification.
+        public const int AccessMask = 0x00000007;
+
+        internal NamespaceLease(string sid) {
+            fixtureSid = new SecurityIdentifier(sid);
+            SessionId = CurrentInteractiveSession();
+            DirectoryName = "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture) + "\\BaseNamedObjects";
+            directory = OpenSessionNamespace(SessionId);
+            try {
+                original = ReadNamespaceDacl(directory);
+                NativeDaclBytes(original); // Refuse a missing or unrestricted NULL DACL.
+                Restored = true; // No mutation until Apply, after the caller owns this lease.
+            } catch {
+                CloseHandle(directory);
+                directory = IntPtr.Zero;
+                throw;
+            }
+        }
+
+        public void Apply() {
+            if (directory == IntPtr.Zero) throw new ObjectDisposedException("NamespaceLease");
+            if (changed || Granted) throw new InvalidOperationException("Namespace lease cannot be applied twice");
+            byte[] updated = WithFixtureAce(original, fixtureSid, AccessMask);
+            changed = true; // Even a failed write must attempt restoration.
+            Restored = false;
+            WriteNamespaceDacl(directory, updated);
+            VerifyNamespaceDacl(directory, updated);
+            Granted = true;
+        }
+
+        public void Dispose() {
+            try {
+                if (changed) {
+                    WriteNamespaceDacl(directory, original);
+                    VerifyNamespaceDacl(directory, original);
+                    changed = false;
+                    Restored = true;
+                }
+            } finally {
+                if (directory != IntPtr.Zero) { CloseHandle(directory); directory = IntPtr.Zero; }
+            }
+        }
+    }
+
+    public static NamespaceLease OpenNamespaceLease(string fixtureSid) {
+        return new NamespaceLease(fixtureSid);
     }
 
     public sealed class DesktopLease : IDisposable {
@@ -304,9 +495,15 @@ public static class ArubaDistributionFixtureLogon {
     & icacls.exe $resultDirectory /grant ("*" + $sid + ':(OI)(CI)M') | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Fixture receipt ACL failed' }
     $desktopLease = [ArubaDistributionFixtureLogon]::GrantDesktop($sid)
+    # Secondary logon shares the host session but does not necessarily inherit
+    # access to its BaseNamedObjects directory. Extend that directory only for
+    # this disposable SID, preserving the product objects' own security checks.
+    $namespaceLease = [ArubaDistributionFixtureLogon]::OpenNamespaceLease($sid)
+    $namespaceLease.Apply()
     $arguments = @($fixtureTrial, '--installer', $fixtureInstaller, '--previous', $fixturePrevious,
                    '--newer', $fixtureNewer, '--output', $receipt, '--product', $fixtureProduct,
                    '--expected-user', $name, '--expected-desktop', $desktopLease.DesktopName,
+                   '--expected-session', $namespaceLease.SessionId.ToString([Globalization.CultureInfo]::InvariantCulture),
                    '--fixture-account')
     foreach ($argument in $arguments) {
         # These arguments are files or fixed switches; Windows file names cannot
@@ -340,9 +537,25 @@ public static class ArubaDistributionFixtureLogon {
             throw "Lifecycle evidence is not for the exact $label EXE supplied"
         }
     }
+    if (!$namespaceLease.Granted -or $result.namespace_probe.passed -ne $true -or
+        $result.namespace_probe.expected_session_id -ne $namespaceLease.SessionId -or
+        $result.namespace_probe.token_session_id -ne $namespaceLease.SessionId -or
+        $result.namespace_probe.process_session_id -ne $namespaceLease.SessionId -or
+        @($result.namespace_probe.local_mutex_cycle).Count -ne 5 -or
+        ($result.namespace_probe.local_mutex_cycle -join ',') -cne 'absent,created,opened,closed,absent') {
+        throw 'The same standard-user token did not pass the session namespace probe.'
+    }
+    foreach ($mutex in @('app','maintenance','download')) {
+        if ($result.namespace_probe.product_mutexes_absent.$mutex -ne $true) {
+            throw "The initial $mutex mutex was not confirmed absent under the fixture token."
+        }
+    }
     if ($exitCode -ne 0 -or !$result.ok -or !$result.passed -or
         $result.installer_sha256 -cne $expectedHashes.installer -or
         $result.identity.sid -cne $sid -or $result.identity.token_elevated -or
+        $result.identity.token_session_id -ne $namespaceLease.SessionId -or
+        $result.identity.process_session_id -ne $namespaceLease.SessionId -or
+        $result.identity.expected_session_matches -ne $true -or
         !$result.identity.profile_matches_token -or !$result.identity.shell_folders_match_environment -or
         !$result.gui.expected_desktop_matches -or $result.gui.desktop -ine $desktopLease.DesktopName -or
         @($result.unresolved_fixture_processes).Count -ne 0) {
@@ -406,6 +619,15 @@ public static class ArubaDistributionFixtureLogon {
             }
         } catch { $processInspectionFailed = $true }
     }
+    if ($null -ne $namespaceLease) {
+        try {
+            $namespaceLease.Dispose()
+            $namespaceAclRestored = $namespaceLease.Restored
+            if (!$namespaceAclRestored) { throw 'Original session namespace DACL restoration was not verified.' }
+        } catch {
+            $hostFailure = (($hostFailure, $_.Exception.Message) | Where-Object { $_ }) -join '; '
+        }
+    }
     if ($null -ne $desktopLease) {
         try {
             $desktopLease.Dispose()
@@ -455,6 +677,11 @@ public static class ArubaDistributionFixtureLogon {
                             scoped_gui_access_granted=($null -ne $desktopLease);
                             station_access_mask='0x000F037F'; desktop_access_mask='0x000F01FF';
                             original_gui_dacls_restored=$desktopAclRestored;
+                            namespace_session_id=$(if ($namespaceLease) { $namespaceLease.SessionId } else { $null });
+                            namespace_directory=$(if ($namespaceLease) { $namespaceLease.DirectoryName } else { $null });
+                            namespace_access_mask='0x00000007';
+                            scoped_namespace_access_granted=($null -ne $namespaceLease -and $namespaceLease.Granted);
+                            original_namespace_dacl_restored=$namespaceAclRestored;
                             profile_cleanup_deferred_until_runner_teardown=$profileCleanupDeferred;
                             account_cleanup_deferred=$accountCleanupDeferred;
                             temporary_files_cleanup_deferred=$filesCleanupDeferred;
