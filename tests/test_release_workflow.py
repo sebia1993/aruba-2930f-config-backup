@@ -368,3 +368,41 @@ def test_local_web_release_uses_the_verified_main_build_only_on_explicit_request
         "windows-distribution-evidence.json",
     ]
     assert target.startswith('"$REPO" --target "$GITHUB_SHA"')
+
+def test_server_2022_comparison_never_replaces_the_required_gate() -> None:
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    jobs = ci["jobs"]
+    primary = jobs["windows-distribution"]
+    comparison = jobs["windows-server-2022-comparison"]
+    assert primary["runs-on"] == "windows-2025"
+    assert primary["outputs"]["comparison_available"] == "${{ steps.comparison_upload.outcome }}"
+    assert comparison["runs-on"] == "windows-2022"
+    assert comparison["needs"] == ["windows-distribution"]
+    assert "needs.windows-distribution.result == 'failure'" in comparison["if"]
+    assert "needs.windows-distribution.outputs.comparison_available == 'success'" in comparison["if"]
+    assert "github.event_name == 'pull_request'" in comparison["if"]
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in comparison["if"]
+    assert "github.head_ref == 'feature/windows-unified-launcher'" in comparison["if"]
+    assert "permissions" not in comparison
+    assert "continue-on-error" not in comparison
+    checkout, _, download, verify, trial, receipt = comparison["steps"]
+    assert checkout["with"]["persist-credentials"] is False
+    assert download["with"]["name"] == "Aruba2930F-independent-comparison-unverified"
+    assert "run-id" not in download["with"]
+    assert "$commit -cne $env:GITHUB_SHA" in verify["run"]
+    assert "prepare_distribution_comparison.py" in verify["run"]
+    assert "$original.Hash -cne $regenerated.Hash" in verify["run"]
+    assert "--source-commit $commit" in verify["run"]
+    assert "./tools/hosted_standard_user_validation.ps1" in trial["run"]
+    for label in ("current", "previous", "newer"):
+        assert f"(Join-Path $verified '{label}/Aruba2930F.exe')" in trial["run"]
+    assert "-AllowNonHostedFixture" not in trial["run"]
+    assert "continue-on-error" not in trial
+    assert receipt["with"]["name"] == "Aruba2930F-server-2022-comparison-diagnostic"
+    assert receipt["if"] == "always()"
+    assert "gh release" not in str(comparison)
+    assert "build-installer.ps1" not in str(comparison)
+    assert set(jobs["publish-local-web"]["needs"]) == {
+        "windows-validate-and-package",
+        "windows-distribution",
+    }

@@ -405,6 +405,19 @@ py -3.14 installed_distribution_validation.py --fixture-account --expected-user 
 기록한다. VM의 성공 또는 실패는 호스트 CI와 별도 비교 근거일 뿐이며 자동
 릴리스 차단을 해제하지 않는다. 실제 운영 PC/장비/데이터에는 이 시험을 수행하지 않는다.
 
+### 추가 OS 비교 진단 (PR 전용)
+
+기존 Windows Server 2025 필수 검증은 변경하지 않는다. 해당 작업이 실패하고
+같은 실행의 비교 artifact 업로드가 성공한 경우에만, 이 작업 브랜치의 동일 저장소 PR에서
+별도 Windows Server 2022 x64 호스트의 진단 작업을 시작한다. 같은 checkout SHA와
+세 EXE/메타데이터/검증기/제품 설정의 manifest를 다시 생성하여 원본 SHA-256과
+대조한 뒤 기존 표준 사용자 검증기를 그대로 실행한다. 새 EXE를 빌드하지 않는다.
+두 환경의 OS build, Edge 실행 및 단계별 receipt를 비교할 수 있다.
+
+2022 진단 결과는 실제 Windows 11 client 검증이나 Windows Server 2025 필수 게이트의
+대체가 아니다. 별도 진단 artifact는 릴리스 입력에 연결하지 않는다. 성공하더라도
+기존 실패를 통과로 변경하지 않는다. 실패 시 동일 환경을 반복 실행하지 않고 차이를 분석한다.
+
 ### 사용자 Windows 11 PC에서 확인할 항목
 
 1. Python이 없는 표준 사용자 계정에서 EXE 더블클릭으로 설치·앱 열기.

@@ -105,6 +105,8 @@ jobs:
   windows-distribution:
     name: Windows single EXE installation and lifecycle
     runs-on: windows-2025
+    outputs:
+      comparison_available: ${{ steps.comparison_upload.outcome }}
     timeout-minutes: 40
     env:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -244,6 +246,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Comparison evidence preparation failed.' }
 
       - name: Retain independent Windows VM comparison evidence
+        id: comparison_upload
         if: failure() && steps.comparison_evidence.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -260,6 +263,71 @@ jobs:
           path: ${{ runner.temp }}/local-web-release/*
           if-no-files-found: error
           retention-days: 1
+
+  windows-server-2022-comparison:
+    name: Diagnostic only - same EXEs on Windows Server 2022
+    needs: [windows-distribution]
+    if: >-
+      !cancelled() && needs.windows-distribution.result == 'failure' &&
+      needs.windows-distribution.outputs.comparison_available == 'success' &&
+      github.repository == 'sebia1993/aruba-2930f-config-backup' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'feature/windows-unified-launcher'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+    steps:
+      - name: Check out same candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.14 x64
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+          architecture: x64
+      - name: Download exact failed-build comparison bundle
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: Aruba2930F-independent-comparison-unverified
+          path: ${{ runner.temp }}/comparison-download
+      - name: Reverify same-run source and all comparison bytes
+        shell: pwsh
+        run: |
+          $commit = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:GITHUB_SHA) { throw 'Comparison checkout mismatch.' }
+          $download = Join-Path $env:RUNNER_TEMP 'comparison-download'
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'comparison-input'
+          $verified = Join-Path $env:RUNNER_TEMP 'comparison-reverified'
+          New-Item -ItemType Directory -Path $buildRoot -ErrorAction Stop | Out-Null
+          foreach ($label in @('current','previous','newer')) {
+            Copy-Item -LiteralPath (Join-Path $download $label) -Destination (Join-Path $buildRoot "unified-$label") -Recurse -ErrorAction Stop
+          }
+          python tools/prepare_distribution_comparison.py --build-root $buildRoot --source-root $PWD.Path --output $verified --source-commit $commit
+          if ($LASTEXITCODE -ne 0) { throw 'Comparison provenance revalidation failed.' }
+          $original = Get-FileHash -LiteralPath (Join-Path $download 'comparison-manifest.json') -Algorithm SHA256
+          $regenerated = Get-FileHash -LiteralPath (Join-Path $verified 'comparison-manifest.json') -Algorithm SHA256
+          if ($original.Hash -cne $regenerated.Hash) { throw 'Comparison manifest mismatch.' }
+      - name: Compare exact EXEs with unchanged standard-user validation
+        shell: pwsh
+        run: |
+          $verified = Join-Path $env:RUNNER_TEMP 'comparison-reverified'
+          ./tools/hosted_standard_user_validation.ps1 `
+            -Installer (Join-Path $verified 'current/Aruba2930F.exe') `
+            -Previous (Join-Path $verified 'previous/Aruba2930F.exe') `
+            -Newer (Join-Path $verified 'newer/Aruba2930F.exe') `
+            -Output (Join-Path $env:RUNNER_TEMP 'server-2022-comparison/diagnostic-receipt.json')
+      - name: Retain diagnostic receipt only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Aruba2930F-server-2022-comparison-diagnostic
+          path: ${{ runner.temp }}/server-2022-comparison/
+          if-no-files-found: warn
+          retention-days: 7
 
   publish-local-web:
     name: Publish verified Windows single EXE and compatibility ZIP
