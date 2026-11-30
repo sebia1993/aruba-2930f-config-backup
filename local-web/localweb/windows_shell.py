@@ -7,6 +7,7 @@ No device requests, account values, or authenticated URLs enter persistent logs.
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import hashlib
 import json
@@ -14,6 +15,7 @@ import ntpath
 import os
 import re
 import subprocess
+import threading
 import time
 import webbrowser
 from contextlib import contextmanager, suppress
@@ -23,9 +25,10 @@ from pathlib import Path
 
 
 class ShellError(RuntimeError):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, stage: str | None = None):
         super().__init__(message)
         self.code = code
+        self.stage = stage
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,7 @@ class InstalledProduct:
     data_subdir: str
     app_mutex: str
     window_title: str
+    download_mutex_prefix: str
 
 
 def load_product(root: Path) -> InstalledProduct | None:
@@ -56,6 +60,7 @@ def load_product(root: Path) -> InstalledProduct | None:
                     "dataSubdir",
                     "appMutex",
                     "windowTitle",
+                    "downloadMutexPrefix",
                 )
             )
         )
@@ -72,6 +77,8 @@ def load_product(root: Path) -> InstalledProduct | None:
         if not re.fullmatch(component + r"\.exe", product.public_exe, re.I):
             raise ValueError
         if not re.fullmatch(r"Local\\[A-Za-z0-9_.-]+", product.app_mutex):
+            raise ValueError
+        if not re.fullmatch(r"Local\\[A-Za-z0-9_.-]+", product.download_mutex_prefix):
             raise ValueError
         return product
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -116,7 +123,118 @@ def _kernel():
     library.ReleaseMutex.restype = wintypes.BOOL
     library.CloseHandle.argtypes = (wintypes.HANDLE,)
     library.CloseHandle.restype = wintypes.BOOL
+    library.GetCurrentProcess.restype = wintypes.HANDLE
+    library.LocalFree.argtypes = (ctypes.c_void_p,)
+    library.LocalFree.restype = ctypes.c_void_p
+    library.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    library.OpenEventW.restype = wintypes.HANDLE
+    library.SetEvent.argtypes = (wintypes.HANDLE,)
+    library.SetEvent.restype = wintypes.BOOL
     return library
+
+
+def _current_user_sid():
+    from ctypes import wintypes
+
+    kernel = _kernel()
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    security.OpenProcessToken.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    )
+    security.GetTokenInformation.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    security.ConvertSidToStringSidW.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.LPWSTR),
+    )
+    token = wintypes.HANDLE()
+    if not security.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        needed = wintypes.DWORD()
+        security.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if not 0 < needed.value <= 65536:
+            raise OSError("Current token identity is unavailable")
+        value = ctypes.create_string_buffer(needed.value)
+        if not security.GetTokenInformation(token, 1, value, needed, ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid_pointer = ctypes.cast(value, ctypes.POINTER(ctypes.c_void_p))[0]
+        text = wintypes.LPWSTR()
+        if not security.ConvertSidToStringSidW(sid_pointer, ctypes.byref(text)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return text.value
+        finally:
+            kernel.LocalFree(text)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _open_ready_event(name):
+    # The public EXE creates this event; the runtime never creates a substitute.
+    handle = _kernel().OpenEventW(2, False, name)  # EVENT_MODIFY_STATE only.
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def _set_ready_event(handle):
+    if not _kernel().SetEvent(handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+@contextmanager
+def startup_handoff(product):
+    if product is None:
+        yield None
+        return
+    name = os.environ.pop(product.product_id + "_LAUNCH_READY_EVENT", None)
+    if name is None:
+        yield None
+        return
+    try:
+        sid = _current_user_sid()
+        if not isinstance(sid, str) or not re.fullmatch(r"S-1(?:-[0-9]+)+", sid):
+            raise ValueError("Invalid current token SID")
+        prefix = product.download_mutex_prefix + sid + ".Ready."
+        if not isinstance(name, str) or not re.fullmatch(
+            re.escape(prefix) + r"[0-9a-fA-F]{32}", name
+        ):
+            raise ValueError("Invalid startup event name")
+        handle = _open_ready_event(name)
+    except (OSError, ValueError) as error:
+        raise ShellError(
+            "startup_handoff_failed", "앱 시작 확인을 연결할 수 없습니다. 다시 실행하세요."
+        ) from error
+    guard = threading.Lock()
+
+    def take_handle():
+        nonlocal handle
+        with guard:
+            current, handle = handle, None
+            return current
+
+    def ready():
+        current = take_handle()
+        if current is not None:
+            try:
+                _set_ready_event(current)
+            finally:
+                _close_handle(current)
+
+    try:
+        yield ready
+    finally:
+        remaining = take_handle()
+        if remaining is not None:
+            _close_handle(remaining)
 
 
 def _create_mutex(name):
@@ -251,25 +369,31 @@ def _edge_processes():
     powershell = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     command = (
         "$ErrorActionPreference='Stop';"
-        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
-        "@(Get-CimInstance Win32_Process -Filter \"Name = 'msedge.exe'\" | "
-        "Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine) | "
-        "ConvertTo-Json -Compress"
+        "try {$rows=@(Get-CimInstance Win32_Process -Filter \"Name = 'msedge.exe'\" | "
+        "Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine)} catch {exit 31};"
+        "try {$json=ConvertTo-Json -InputObject $rows -Compress;"
+        "$bytes=[Text.UTF8Encoding]::new($false).GetBytes($json)} catch {exit 32};"
+        "try {$stream=[Console]::OpenStandardOutput();"
+        "$stream.Write($bytes,0,$bytes.Length);$stream.Flush()} catch {exit 33}"
     )
+    encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+    stage = "process_start"
     try:
         result = subprocess.run(
-            [str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
+            [str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            encoding="utf-8",
-            timeout=6,
+            timeout=15,
             check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        stage = "process_decode"
         if len(result.stdout) > 2_000_000:
             raise ValueError
-        rows = json.loads(result.stdout) if result.stdout.strip() else []
-        if isinstance(rows, dict):
-            rows = [rows]
+        rows = json.loads(result.stdout.decode("utf-8-sig"))
+        if not isinstance(rows, list):
+            raise ValueError
+        stage = "process_rows"
         processes = []
         for row in rows:
             executable, command_line = row.get("ExecutablePath"), row.get("CommandLine")
@@ -291,9 +415,16 @@ def _edge_processes():
         AttributeError,
         subprocess.SubprocessError,
     ) as exc:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            stage = "process_timeout"
+        elif isinstance(exc, subprocess.CalledProcessError):
+            stage = {31: "process_query", 32: "serialize", 33: "pipe_write"}.get(
+                exc.returncode, "powershell_exit"
+            )
         raise ShellError(
             "window_query_failed",
             "기존 앱 창의 소유 프로세스를 확인할 수 없습니다. 잠시 후 다시 실행하세요.",
+            stage=stage,
         ) from exc
 
 
@@ -416,8 +547,22 @@ def open_application(url, product, directory, *, reuse=False):
         recent = 0 <= time.time() - marker.get("started", 0) < 20
         deadline = time.monotonic() + 6
         while True:
-            pids = owned_edge_processes(_edge_processes(), str(edge), str(profile))
-            windows = _windows()
+            windows = [
+                window
+                for window in _windows()
+                if window.visible and window.class_name == "Chrome_WidgetWin_1"
+            ]
+            if windows:
+                pids = owned_edge_processes(_edge_processes(), str(edge), str(profile))
+                # CIM can be slow. A window may have closed and its HWND may
+                # have been reused while process ownership was being queried.
+                windows = [
+                    window
+                    for window in _windows()
+                    if window.visible and window.class_name == "Chrome_WidgetWin_1"
+                ]
+            else:
+                pids = set()
             scoped = [w for w in windows if w.pid in pids and w.visible]
             if reuse:
                 matches = [
@@ -486,6 +631,18 @@ def write_startup_failure(directory, diagnostic, error):
         "exception": safe(type(error).__name__),
         "code": safe(error.code) if isinstance(error, ShellError) else "startup_failed",
     }
+    if isinstance(error, ShellError) and error.stage is not None:
+        row["stage"] = safe(error.stage)
+    cause = error.__cause__
+    if cause is not None:
+        row["cause_class"] = safe(type(cause).__name__)
+        for key in ("errno", "winerror", "returncode"):
+            value = getattr(cause, key, None)
+            if type(value) is int:
+                row[key] = value
+        timeout = getattr(cause, "timeout", None)
+        if type(timeout) in (int, float) and 0 <= timeout <= 3600:
+            row["timeout"] = timeout
     with suppress(OSError):
         folder = directory / "logs"
         folder.mkdir(parents=True, exist_ok=True)

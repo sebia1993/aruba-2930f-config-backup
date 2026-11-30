@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
@@ -217,14 +218,32 @@ internal static class AppLauncher
         return DownloadMutexName() + ".Ready." + Guid.NewGuid().ToString("N");
     }
 
-    internal static void SignalStartup()
+    internal static string ValidatedStartupEventName()
     {
         string name = Environment.GetEnvironmentVariable(StartupEventVariable);
+        if (name == null) return null;
         string prefix = DownloadMutexName() + ".Ready.";
         Guid suffix;
-        if (name == null || !name.StartsWith(prefix, StringComparison.Ordinal) ||
-            !Guid.TryParseExact(name.Substring(prefix.Length), "N", out suffix)) return;
-        try { using (EventWaitHandle ready = EventWaitHandle.OpenExisting(name)) ready.Set(); }
+        if (!name.StartsWith(prefix, StringComparison.Ordinal) ||
+            !Guid.TryParseExact(name.Substring(prefix.Length), "N", out suffix)) return null;
+        try { using (EventWaitHandle ready = EventWaitHandle.OpenExisting(name, EventWaitHandleRights.Modify)) { } }
+        catch (WaitHandleCannotBeOpenedException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        return name;
+    }
+
+    internal static void ConfigureRuntimeHandoff(ProcessStartInfo start, bool diagnostic)
+    {
+        string name = ValidatedStartupEventName();
+        start.EnvironmentVariables.Remove(StartupEventVariable);
+        if (!diagnostic && name != null) start.EnvironmentVariables[StartupEventVariable] = name;
+    }
+
+    internal static void SignalStartup()
+    {
+        string name = ValidatedStartupEventName();
+        if (name == null) return;
+        try { using (EventWaitHandle ready = EventWaitHandle.OpenExisting(name, EventWaitHandleRights.Modify)) ready.Set(); }
         catch (WaitHandleCannotBeOpenedException) { } // The originating launcher may have closed.
         catch (UnauthorizedAccessException) { }
     }
@@ -261,8 +280,18 @@ internal static class AppLauncher
         if (handle == IntPtr.Zero || handle == new IntPtr(-1) || GetFileType(handle) == 0) return false;
         try
         {
-            if (GetFileType(handle) == 3 && Console.OutputEncoding.CodePage != 65001)
-                Console.OutputEncoding = new UTF8Encoding(false);
+            uint type = GetFileType(handle);
+            if (type == 1 || type == 3) // Disk or pipe: no attached console is required.
+            {
+                byte[] bytes = new UTF8Encoding(false).GetBytes(message + Environment.NewLine);
+                using (Stream output = error ? Console.OpenStandardError() : Console.OpenStandardOutput())
+                {
+                    if (output == Stream.Null) return false;
+                    output.Write(bytes, 0, bytes.Length);
+                    output.Flush();
+                }
+                return true;
+            }
             if (error) Console.Error.WriteLine(message); else Console.Out.WriteLine(message);
             return true;
         }
@@ -321,14 +350,18 @@ internal static class AppLauncher
                     RedirectStandardOutput = options.Diagnostic,
                     RedirectStandardError = options.Diagnostic
                 };
-                child.StartInfo.EnvironmentVariables.Remove(StartupEventVariable);
+                ConfigureRuntimeHandoff(child.StartInfo, options.Diagnostic);
                 if (options.Diagnostic)
                     ConfigureDiagnosticOutput(child, delegate(string text, bool error) { WriteConsole(text, error); });
                 if (!child.Start()) throw new InvalidOperationException("로컬 서버를 시작할 수 없습니다.");
                 if (options.Diagnostic) { child.BeginOutputReadLine(); child.BeginErrorReadLine(); }
                 gate.ReleaseMutex();
                 acquired = false;
-                SignalStartup();
+                // Normal startup is acknowledged by the runtime only after it
+                // can serve requests and has opened/restored the requested UI.
+                // Diagnostics instead acknowledge this handoff and wait for the
+                // child below; the public launcher propagates its actual result.
+                if (options.Diagnostic) SignalStartup();
                 // This stub remains alive, keeping the app mutex visible even
                 // for noncanonical --data-dir paths until the server has exited.
                 child.WaitForExit();
@@ -347,9 +380,10 @@ internal static class AppLauncher
     private static int Main(string[] args)
     {
         bool diagnostic = args.Contains("--version") || args.Contains("--smoke-test");
-        bool startedByDownload = !String.IsNullOrEmpty(Environment.GetEnvironmentVariable(StartupEventVariable));
+        bool startedByDownload = false;
         try
         {
+            startedByDownload = ValidatedStartupEventName() != null;
             Arguments options = ParseArguments(args);
             if (IsElevated())
             {

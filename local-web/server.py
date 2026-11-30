@@ -27,6 +27,7 @@ from localweb.windows_shell import (  # noqa: E402
     application_mutex,
     load_product,
     open_application,
+    startup_handoff,
     write_startup_failure,
 )
 
@@ -601,6 +602,7 @@ class LocalServer(ThreadingHTTPServer):
         self._browsers = set()
         self._close_after = None
         self._stopping = False
+        self._startup_ready = None
         super().__init__(*args, **kwargs)
 
     def browser_opening(self):
@@ -630,9 +632,14 @@ class LocalServer(ThreadingHTTPServer):
             self._stopping = True
 
     def service_actions(self):
+        # BaseServer invokes this only after entering its serving loop. The
+        # callback is installed after browser opening succeeds, never at spawn.
         with self._browser_lock:
             if self._stopping:
                 return
+            if self._startup_ready is not None:
+                ready, self._startup_ready = self._startup_ready, None
+                ready()
             if self._close_after is None:
                 self.jobs.tick_monitor()
                 return
@@ -697,7 +704,7 @@ def open_existing(directory, no_browser, product=None):
     raise RuntimeError("실행 중인 서버의 응답을 기다리는 중입니다. 잠시 후 다시 여세요.")
 
 
-def start(directory, port, no_browser):
+def start(directory, port, no_browser, *, startup_ready=None):
     if _RUNTIME_IMPORT_ERROR is not None:
         raise _RUNTIME_IMPORT_ERROR
     directory = directory.resolve()
@@ -712,7 +719,12 @@ def start(directory, port, no_browser):
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
-            return open_existing(directory, no_browser, product)
+            result = open_existing(directory, no_browser, product)
+            # The existing instance has passed its identity/health check and
+            # the requested activation has completed without an exception.
+            if startup_ready is not None:
+                startup_ready()
+            return result
         try:
             server = LocalServer(("127.0.0.1", port), Handler)
         except OSError as exc:
@@ -748,6 +760,7 @@ def start(directory, port, no_browser):
                         product,
                         directory,
                     )
+                server._startup_ready = startup_ready
                 server.serve_forever(poll_interval=0.2)
             finally:
                 server.sharing.close()
@@ -766,33 +779,48 @@ def main(argv=None):
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args(argv)
     directory = args.data_dir or Path(os.environ["LOCALAPPDATA"]) / "Aruba2930FLocalWeb" / "data"
+    download_owns_error_ui = False
     try:
-        if _RUNTIME_IMPORT_ERROR is not None:
-            raise _RUNTIME_IMPORT_ERROR
-        if args.data_dir is None:
+        with ExitStack() as startup:
             product = load_product(ROOT)
-            if product:
-                directory = Path(os.environ["LOCALAPPDATA"]) / product.data_subdir / "data"
-        if args.smoke_test:
-            from tempfile import TemporaryDirectory
+            ready = startup.enter_context(startup_handoff(product))
+            # Only a verified existing event from this product/current SID can
+            # transfer error UI ownership. Direct shortcuts keep their dialog.
+            download_owns_error_ui = ready is not None
 
-            with TemporaryDirectory() as temp, LocalServer(("127.0.0.1", 0), Handler) as server:
-                server.jobs = Jobs(Path(temp))
-                server.instance = secrets.token_hex(16)
-                for asset in STATIC.values():
-                    if not (ROOT / "static" / asset).is_file():
-                        raise FileNotFoundError(asset)
-                probe = threading.Thread(target=server.handle_request, daemon=True)
-                probe.start()
-                with build_opener(ProxyHandler({})).open(
-                    f"http://127.0.0.1:{server.server_port}/health", timeout=5
-                ) as res:
-                    if json.load(res)["instance"] != server.instance:
-                        raise RuntimeError("health probe")
-                probe.join(5)
-            print(json.dumps({"version": VERSION, "ok": True}))
-        else:
-            start(directory, args.port, args.no_browser)
+            def acknowledge_ready():
+                nonlocal download_owns_error_ui
+                ready()
+                # The download launcher may detach now. Later runtime errors
+                # belong to this application and must retain their own dialog.
+                download_owns_error_ui = False
+
+            if _RUNTIME_IMPORT_ERROR is not None:
+                raise _RUNTIME_IMPORT_ERROR
+            if args.data_dir is None and product:
+                directory = Path(os.environ["LOCALAPPDATA"]) / product.data_subdir / "data"
+            if args.smoke_test:
+                from tempfile import TemporaryDirectory
+
+                with TemporaryDirectory() as temp, LocalServer(("127.0.0.1", 0), Handler) as server:
+                    server.jobs = Jobs(Path(temp))
+                    server.instance = secrets.token_hex(16)
+                    for asset in STATIC.values():
+                        if not (ROOT / "static" / asset).is_file():
+                            raise FileNotFoundError(asset)
+                    probe = threading.Thread(target=server.handle_request, daemon=True)
+                    probe.start()
+                    with build_opener(ProxyHandler({})).open(
+                        f"http://127.0.0.1:{server.server_port}/health", timeout=5
+                    ) as res:
+                        if json.load(res)["instance"] != server.instance:
+                            raise RuntimeError("health probe")
+                    probe.join(5)
+                print(json.dumps({"version": VERSION, "ok": True}))
+            elif ready is None:
+                start(directory, args.port, args.no_browser)
+            else:
+                start(directory, args.port, args.no_browser, startup_ready=acknowledge_ready)
         return 0
     except Exception as exc:
         try:
@@ -816,7 +844,7 @@ def main(argv=None):
         message += f"\n진단 코드 {diagnostic}"
         if sys.stderr is not None:
             print(message, file=sys.stderr)
-        else:
+        elif not download_owns_error_ui:
             import ctypes
 
             ctypes.windll.user32.MessageBoxW(0, message, "Aruba 2930F", 0x10)

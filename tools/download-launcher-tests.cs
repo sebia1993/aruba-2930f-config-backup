@@ -19,6 +19,9 @@ internal static class DownloadLauncherTests
     [return: MarshalAs(UnmanagedType.U1)]
     private static extern bool CreateSymbolicLink(string link, string target, int flags);
 
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetConsoleWindow();
+
     private static void Equal<T>(T expected, T actual, string description)
     {
         assertions++;
@@ -217,6 +220,149 @@ internal static class DownloadLauncherTests
                 Equal("diagnostic stderr", String.Join("|", error), "diagnostic stderr is forwarded separately");
             }
         }
+    }
+
+    private static void RuntimeHandoffRules()
+    {
+        if (Environment.OSVersion.Platform != PlatformID.Win32NT) return;
+        string previous = Environment.GetEnvironmentVariable(AppLauncher.StartupEventVariable);
+        string readyName = AppLauncher.NewStartupEventName();
+        string prefix = @"Local\ArubaRuntimeHandoff." + Guid.NewGuid().ToString("N");
+        try
+        {
+            Environment.SetEnvironmentVariable(AppLauncher.StartupEventVariable, readyName);
+            using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset, readyName))
+            using (var spawned = new EventWaitHandle(false, EventResetMode.ManualReset, prefix + ".Spawned"))
+            using (var allowReady = new EventWaitHandle(false, EventResetMode.ManualReset, prefix + ".AllowReady"))
+            using (var release = new EventWaitHandle(false, EventResetMode.ManualReset, prefix + ".Release"))
+            using (var completed = new ManualResetEvent(false))
+            using (var process = new Process())
+            {
+                process.StartInfo = new ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location) {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    Arguments = String.Join(" ", new[] { "--runtime-ready-child", prefix }.Select(AppLauncher.Quote))
+                };
+                AppLauncher.ConfigureRuntimeHandoff(process.StartInfo, false);
+                int status = -1;
+                Exception failure = null;
+                var waiter = new Thread(delegate() {
+                    try { status = DownloadLauncher.WaitForApplication(process, ready, false); }
+                    catch (Exception ex) { failure = ex; }
+                    finally { completed.Set(); }
+                });
+                waiter.IsBackground = true;
+                process.Start();
+                try
+                {
+                    Equal(true, spawned.WaitOne(5000), "runtime child starts and receives the validated handoff");
+                    waiter.Start();
+                    Equal(false, completed.WaitOne(250), "process creation alone is not application readiness");
+                    Equal(false, process.HasExited, "runtime is still waiting before application readiness");
+                    allowReady.Set();
+                    Equal(true, completed.WaitOne(5000), "real runtime readiness releases the public launcher");
+                    if (failure != null) throw failure;
+                    Equal(0, status, "normal launch succeeds after runtime readiness");
+                    Equal(false, process.HasExited, "healthy GUI detaches while runtime remains alive");
+                }
+                finally
+                {
+                    allowReady.Set();
+                    release.Set();
+                    process.WaitForExit();
+                    if ((waiter.ThreadState & System.Threading.ThreadState.Unstarted) == 0) waiter.Join(5000);
+                }
+            }
+
+            foreach (int exitCode in new[] { 0, 23 })
+            using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset))
+            using (var process = new Process())
+            {
+                process.StartInfo = new ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location) {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    Arguments = "--exit-without-ready " + exitCode.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                };
+                process.Start();
+                try
+                {
+                    DownloadLauncher.WaitForApplication(process, ready, false);
+                    throw new Exception("An unsignaled runtime exit was reported as a successful GUI launch");
+                }
+                catch (DownloadLauncher.LauncherFailure ex)
+                {
+                    Equal(9, ex.Code, "runtime exit without readiness remains a public startup failure");
+                }
+                finally { process.WaitForExit(); }
+                Equal(exitCode, process.ExitCode, "startup wait observes actual child completion");
+            }
+
+            foreach (int exitCode in new[] { 0, 23 })
+            {
+                string name = AppLauncher.NewStartupEventName();
+                using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset, name))
+                using (var process = new Process())
+                {
+                    process.StartInfo = new ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location) {
+                        UseShellExecute = false, CreateNoWindow = true,
+                        Arguments = String.Join(" ", new[] { "--ready-then-exit", name,
+                            exitCode.ToString(System.Globalization.CultureInfo.InvariantCulture) }.Select(AppLauncher.Quote))
+                    };
+                    process.Start();
+                    process.WaitForExit();
+                    if (exitCode == 0)
+                        Equal(0, DownloadLauncher.WaitForApplication(process, ready, false),
+                            "acknowledged clean duplicate exit remains successful");
+                    else
+                    {
+                        try
+                        {
+                            DownloadLauncher.WaitForApplication(process, ready, false);
+                            throw new Exception("An already failed runtime was reported as a successful GUI launch");
+                        }
+                        catch (DownloadLauncher.LauncherFailure ex)
+                        {
+                            Equal(9, ex.Code, "observable nonzero child exit remains a startup failure despite readiness");
+                        }
+                    }
+                }
+            }
+
+            Environment.SetEnvironmentVariable(AppLauncher.StartupEventVariable, prefix + ".Unrelated");
+            var invalid = new ProcessStartInfo();
+            AppLauncher.ConfigureRuntimeHandoff(invalid, false);
+            Equal(null, invalid.EnvironmentVariables[AppLauncher.StartupEventVariable],
+                "unrelated event namespace is not passed to the runtime");
+
+            string stale = AppLauncher.NewStartupEventName();
+            Environment.SetEnvironmentVariable(AppLauncher.StartupEventVariable, stale);
+            Equal(null, AppLauncher.ValidatedStartupEventName(), "a stale event name does not claim launcher error UI");
+            using (var wrongType = new Mutex(false, stale))
+                Equal(null, AppLauncher.ValidatedStartupEventName(), "another kernel object cannot claim runtime readiness");
+
+            string diagnosticReady = AppLauncher.NewStartupEventName();
+            Environment.SetEnvironmentVariable(AppLauncher.StartupEventVariable, diagnosticReady);
+            using (var handoff = new EventWaitHandle(false, EventResetMode.ManualReset, diagnosticReady))
+            using (var process = new Process())
+            {
+                var output = new List<string>();
+                var error = new List<string>();
+                process.StartInfo = new ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location) {
+                    UseShellExecute = false, CreateNoWindow = true, Arguments = "--console-child"
+                };
+                AppLauncher.ConfigureRuntimeHandoff(process.StartInfo, true);
+                AppLauncher.ConfigureDiagnosticOutput(process, delegate(string value, bool isError) {
+                    lock (output) { if (isError) error.Add(value); else output.Add(value); }
+                });
+                process.Start();
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                process.WaitForExit();
+                Equal(0, process.ExitCode, "real forwarding writes to redirected handles without a console or runtime handoff");
+                Equal("진단 stdout: 한글 2930F", String.Join("|", output), "redirected stdout preserves UTF-8 Korean text");
+                Equal("진단 stderr: 오류 2930F", String.Join("|", error), "redirected stderr preserves UTF-8 Korean text");
+                Equal(false, handoff.WaitOne(0), "diagnostic runtime cannot emit normal GUI readiness");
+            }
+        }
+        finally { Environment.SetEnvironmentVariable(AppLauncher.StartupEventVariable, previous); }
     }
 
     private static void PolicyRules()
@@ -493,6 +639,36 @@ internal static class DownloadLauncherTests
 
     private static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--console-child")
+        {
+            if (GetConsoleWindow() != IntPtr.Zero ||
+                Environment.GetEnvironmentVariable(AppLauncher.StartupEventVariable) != null) return 25;
+            bool output = AppLauncher.WriteConsole("진단 stdout: 한글 2930F", false);
+            bool error = AppLauncher.WriteConsole("진단 stderr: 오류 2930F", true);
+            return output && error && GetConsoleWindow() == IntPtr.Zero ? 0 : 26;
+        }
+        if (args.Length == 2 && args[0] == "--exit-without-ready")
+            return Int32.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture);
+        if (args.Length == 3 && args[0] == "--ready-then-exit")
+        {
+            using (var ready = EventWaitHandle.OpenExisting(args[1])) ready.Set();
+            return Int32.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture);
+        }
+        if (args.Length == 2 && args[0] == "--runtime-ready-child")
+        {
+            string name = Environment.GetEnvironmentVariable(AppLauncher.StartupEventVariable);
+            if (name == null) return 25;
+            using (var ready = EventWaitHandle.OpenExisting(name))
+            using (var spawned = EventWaitHandle.OpenExisting(args[1] + ".Spawned"))
+            using (var allowReady = EventWaitHandle.OpenExisting(args[1] + ".AllowReady"))
+            using (var release = EventWaitHandle.OpenExisting(args[1] + ".Release"))
+            {
+                spawned.Set();
+                if (!allowReady.WaitOne(TimeSpan.FromSeconds(10))) return 24;
+                ready.Set();
+                return release.WaitOne(TimeSpan.FromSeconds(20)) ? 0 : 24;
+            }
+        }
         if (args.Length == 3 && args[0] == "--diagnostic-child")
         {
             using (EventWaitHandle ready = EventWaitHandle.OpenExisting(args[1])) ready.Set();
@@ -509,6 +685,7 @@ internal static class DownloadLauncherTests
             CommandLineRules();
             DataDirectoryRules();
             DiagnosticProcessRules();
+            RuntimeHandoffRules();
             PolicyRules();
             InventoryRules();
             VersionEvidenceRules();

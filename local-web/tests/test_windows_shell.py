@@ -1,9 +1,13 @@
 """Installed launch behavior without Edge, Windows APIs, or device connections."""
 
+import base64
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -17,6 +21,7 @@ PRODUCT = {
     "dataSubdir": "Aruba2930FLocalWeb",
     "appMutex": "Local\\Aruba2930FLocalWeb.App",
     "windowTitle": "Aruba 2930F 로컬 웹",
+    "downloadMutexPrefix": "Local\\Aruba2930FLocalWeb.Download.",
 }
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 PROFILE = r"C:\Users\Operator\AppData\Local\Aruba2930FLocalWeb\browser-profile"
@@ -47,6 +52,7 @@ class InstalledShellTests(unittest.TestCase):
             ("publicExe", "../other.exe"),
             ("dataSubdir", ".."),
             ("appMutex", "Global\\Other"),
+            ("downloadMutexPrefix", "Global\\Other"),
             ("windowTitle", ""),
         ):
             with self.subTest(field=field):
@@ -69,6 +75,13 @@ class InstalledShellTests(unittest.TestCase):
         )
         product = shell.load_product(self.root)
         self.assertEqual(product.app_mutex, "Local\\IndependentProduct.Instance")
+
+    def test_product_accepts_configured_download_prefix_without_trailing_dot(self):
+        (self.root / "product.json").write_text(
+            json.dumps({**PRODUCT, "downloadMutexPrefix": "Local\\IndependentProduct.Download"})
+        )
+        product = shell.load_product(self.root)
+        self.assertEqual(product.download_mutex_prefix, "Local\\IndependentProduct.Download")
 
     def test_process_ownership_requires_exact_executable_and_profile_argument(self):
         processes = [
@@ -211,6 +224,237 @@ class InstalledShellTests(unittest.TestCase):
         self.assertNotIn("test-secret", path.read_text())
         self.assertNotIn("private-token", path.read_text())
         self.assertNotIn("Private", path.read_text())
+
+    def test_no_visible_chrome_window_does_not_require_a_process_query(self):
+        _, _, spawned = self.native_environment()
+        with patch.object(shell, "_edge_processes", side_effect=AssertionError("unexpected query")):
+            self.assertEqual(
+                shell.open_application("http://127.0.0.1/start/example", self.product, self.data),
+                "opened",
+            )
+        self.assertEqual(len(spawned), 1)
+
+    def test_visible_owned_window_with_wrong_title_still_blocks_duplicate(self):
+        profile = shell.browser_profile(self.product, self.data)
+        process = shell.EdgeProcess(10, 1, EDGE, (EDGE, "--user-data-dir=" + str(profile)))
+        window = shell.AppWindow(123, 10, "Loading", True, "Chrome_WidgetWin_1")
+        _, _, spawned = self.native_environment([process], [window])
+        with self.assertRaises(shell.ShellError) as error:
+            shell.open_application(
+                "http://127.0.0.1/start/example", self.product, self.data, reuse=True
+            )
+        self.assertEqual(error.exception.code, "window_unrecognized")
+        self.assertEqual(spawned, [])
+
+    def test_window_reused_during_process_query_is_not_restored(self):
+        profile = shell.browser_profile(self.product, self.data)
+        process = shell.EdgeProcess(10, 1, EDGE, (EDGE, "--user-data-dir=" + str(profile)))
+        old = shell.AppWindow(123, 10, PRODUCT["windowTitle"], True, "Chrome_WidgetWin_1")
+        reused = shell.AppWindow(123, 20, PRODUCT["windowTitle"], True, "Chrome_WidgetWin_1")
+        _, restored, spawned = self.native_environment([process], [old])
+        with patch.object(shell, "_windows", side_effect=[[old], [reused]]):
+            self.assertEqual(
+                shell.open_application(
+                    "http://127.0.0.1/start/example", self.product, self.data, reuse=True
+                ),
+                "opened",
+            )
+        self.assertEqual(restored, [])
+        self.assertEqual(len(spawned), 1)
+
+    def test_headless_query_decodes_utf8_rows_and_uses_explicit_child_io(self):
+        command_line = '"C:\\한글\\msedge.exe" --user-data-dir="C:\\한글\\profile"'
+        payload = json.dumps(
+            [
+                {
+                    "ProcessId": 12,
+                    "ParentProcessId": 4,
+                    "ExecutablePath": "C:\\한글\\msedge.exe",
+                    "CommandLine": command_line,
+                }
+            ],
+            ensure_ascii=False,
+        ).encode("utf-8")
+        calls = []
+
+        def execute(arguments, **options):
+            calls.append((arguments, options))
+            return subprocess.CompletedProcess(arguments, 0, stdout=payload, stderr=b"")
+
+        with (
+            patch.dict(os.environ, {"SYSTEMROOT": "C:\\Windows"}),
+            patch.object(shell.subprocess, "run", side_effect=execute),
+            patch.object(shell, "_command_line_arguments", return_value=("fixture",)) as parse,
+        ):
+            processes = shell._edge_processes()
+        self.assertEqual(processes[0].executable, "C:\\한글\\msedge.exe")
+        self.assertEqual(parse.call_args.args, (command_line,))
+        arguments, options = calls[0]
+        self.assertIn("-EncodedCommand", arguments)
+        base64.b64decode(arguments[-1], validate=True).decode("utf-16-le")
+        self.assertEqual(options["stdin"], subprocess.DEVNULL)
+        self.assertEqual(options["timeout"], 15)
+
+    def test_query_timeout_records_safe_cause_without_private_streams(self):
+        cause = subprocess.TimeoutExpired(
+            ["private-command-secret"],
+            15,
+            output=b"private-output-secret",
+            stderr=b"private-error-secret",
+        )
+        with (
+            patch.dict(os.environ, {"SYSTEMROOT": "C:\\Windows"}),
+            patch.object(shell.subprocess, "run", side_effect=cause),
+            self.assertRaises(shell.ShellError) as failure,
+        ):
+            shell._edge_processes()
+        shell.write_startup_failure(self.data, "A2930-TEST", failure.exception)
+        text = (self.data / "logs" / "startup.jsonl").read_text()
+        row = json.loads(text)
+        self.assertEqual(row.get("stage"), "process_timeout")
+        self.assertEqual(row.get("cause_class"), "TimeoutExpired")
+        self.assertEqual(row.get("timeout"), 15)
+        self.assertNotIn("secret", text)
+
+    def test_query_failure_exit_identifies_safe_stage(self):
+        for status, stage in ((31, "process_query"), (32, "serialize"), (33, "pipe_write")):
+            with self.subTest(status=status):
+                cause = subprocess.CalledProcessError(status, ["private-command"], stderr=b"secret")
+                with (
+                    patch.dict(os.environ, {"SYSTEMROOT": "C:\\Windows"}),
+                    patch.object(shell.subprocess, "run", side_effect=cause),
+                    self.assertRaises(shell.ShellError) as failure,
+                ):
+                    shell._edge_processes()
+                shell.write_startup_failure(self.data, "A2930-TEST", failure.exception)
+                row = json.loads(
+                    (self.data / "logs" / "startup.jsonl").read_text().splitlines()[-1]
+                )
+                self.assertEqual(row.get("stage"), stage)
+                self.assertEqual(row.get("returncode"), status)
+                self.assertNotIn("secret", json.dumps(row))
+
+    def handoff_environment(self, name):
+        self.assertTrue(callable(getattr(shell, "startup_handoff", None)))
+        variable = PRODUCT["productId"] + "_LAUNCH_READY_EVENT"
+        self.enterContext(patch.dict(os.environ, {variable: name}))
+        self.enterContext(patch.object(shell, "_current_user_sid", return_value="S-1-5-21-1001"))
+        opened, signaled, closed = [], [], []
+        self.enterContext(
+            patch.object(
+                shell, "_open_ready_event", side_effect=lambda value: opened.append(value) or 42
+            )
+        )
+        self.enterContext(patch.object(shell, "_set_ready_event", side_effect=signaled.append))
+        self.enterContext(patch.object(shell, "_close_handle", side_effect=closed.append))
+        return variable, opened, signaled, closed
+
+    def test_valid_handoff_consumes_environment_signals_once_and_closes(self):
+        name = "Local\\Aruba2930FLocalWeb.Download.S-1-5-21-1001.Ready." + "a" * 32
+        variable, opened, signaled, closed = self.handoff_environment(name)
+        with shell.startup_handoff(self.product) as ready:
+            self.assertNotIn(variable, os.environ)
+            self.assertEqual(signaled, [])
+            ready()
+            ready()
+            self.assertEqual(closed, [42])
+        self.assertEqual(opened, [name])
+        self.assertEqual(signaled, [42])
+        self.assertEqual(closed, [42])
+
+    def test_unconsumed_handoff_closes_without_signaling_on_startup_error(self):
+        name = "Local\\Aruba2930FLocalWeb.Download.S-1-5-21-1001.Ready." + "a" * 32
+        _, _, signaled, closed = self.handoff_environment(name)
+        with (
+            self.assertRaisesRegex(RuntimeError, "startup failed"),
+            shell.startup_handoff(self.product),
+        ):
+            raise RuntimeError("startup failed")
+        self.assertEqual(signaled, [])
+        self.assertEqual(closed, [42])
+
+    def test_handoff_signal_error_closes_handle_without_retry(self):
+        name = "Local\\Aruba2930FLocalWeb.Download.S-1-5-21-1001.Ready." + "a" * 32
+        _, _, _, closed = self.handoff_environment(name)
+        with (
+            patch.object(shell, "_set_ready_event", side_effect=OSError("signal failed")),
+            shell.startup_handoff(self.product) as ready,
+        ):
+            with self.assertRaises(OSError):
+                ready()
+            ready()
+        self.assertEqual(closed, [42])
+
+    def test_handoff_rejects_other_users_products_global_names_and_bad_guids(self):
+        prefix = "Local\\Aruba2930FLocalWeb.Download.S-1-5-21-1001.Ready."
+        for name in (
+            "",
+            prefix + "a" * 31,
+            prefix + "a" * 32 + ".extra",
+            prefix.replace("1001", "1002") + "a" * 32,
+            prefix.replace("Local\\", "Global\\", 1) + "a" * 32,
+            prefix.replace("Aruba2930F", "Other") + "a" * 32,
+        ):
+            with self.subTest(name=name):
+                variable, opened, signaled, closed = self.handoff_environment(name)
+                with self.assertRaises(shell.ShellError), shell.startup_handoff(self.product):
+                    self.fail("invalid handoff accepted")
+                self.assertNotIn(variable, os.environ)
+                self.assertEqual((opened, signaled, closed), ([], [], []))
+
+    def test_missing_handoff_does_not_query_token_or_open_native_event(self):
+        self.assertTrue(callable(getattr(shell, "startup_handoff", None)))
+        variable = PRODUCT["productId"] + "_LAUNCH_READY_EVENT"
+        with (
+            patch.dict(os.environ, {}),
+            patch.object(
+                shell, "_current_user_sid", side_effect=AssertionError("unexpected token query")
+            ),
+        ):
+            os.environ.pop(variable, None)
+            with shell.startup_handoff(self.product) as ready:
+                self.assertIsNone(ready)
+
+    @unittest.skipUnless(os.name == "nt", "Requires Windows pythonw and Windows PowerShell")
+    def test_pythonw_headless_query_emits_utf8_without_console_encoding(self):
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        if not pythonw.is_file():
+            self.skipTest("Windows pythonw is unavailable")
+        receipt = self.root / "headless-query.json"
+        # Stub only CIM in the child PowerShell session. The product's actual
+        # encoded command, headless pipe writing, decoding and argv parser run.
+        script = textwrap.dedent(f"""
+            import base64, json, subprocess, sys
+            from pathlib import Path
+            sys.path.insert(0, {str(Path(shell.__file__).parent.parent)!r})
+            from localweb import windows_shell as shell
+            run = subprocess.run
+            def execute(arguments, **options):
+                command = base64.b64decode(arguments[-1]).decode('utf-16-le')
+                stub = \"function Get-CimInstance {{ param($ClassName,$Filter); [pscustomobject]@{{ ProcessId=12; ParentProcessId=4; ExecutablePath='C:\\\\한글\\\\msedge.exe'; CommandLine='fixture' }} }};\"
+                arguments = list(arguments)
+                arguments[-1] = base64.b64encode((stub + command).encode('utf-16-le')).decode('ascii')
+                return run(arguments, **options)
+            shell.subprocess.run = execute
+            try:
+                rows = shell._edge_processes()
+                result = {{'ok': True, 'path': rows[0].executable}}
+            except Exception as error:
+                result = {{'ok': False, 'type': type(error).__name__, 'cause': type(error.__cause__).__name__}}
+            Path({str(receipt)!r}).write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
+        """)
+        completed = subprocess.run(
+            [str(pythonw), "-c", script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=35,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.assertEqual(completed.returncode, 0)
+        result = json.loads(receipt.read_text(encoding="utf-8"))
+        self.assertTrue(result["ok"], result)
+        self.assertIn("한글", result["path"])
 
 
 if __name__ == "__main__":

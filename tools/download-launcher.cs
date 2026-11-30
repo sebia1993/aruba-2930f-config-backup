@@ -61,7 +61,7 @@ internal static class DownloadLauncher
         internal string Error;
     }
 
-    private sealed class LauncherFailure : Exception
+    internal sealed class LauncherFailure : Exception
     {
         internal readonly int Code;
         internal LauncherFailure(int code, string message) : base(message) { Code = code; }
@@ -603,7 +603,8 @@ internal static class DownloadLauncher
 
     // The caller must release the download gate before entering this method.
     // Diagnostic invocations are command-line operations: their real completion,
-    // streams and exit status must reach the caller. GUI launches stay detached.
+    // streams and exit status must reach the caller. GUI launches detach only
+    // after the runtime reports readiness, not merely after its process starts.
     internal static int WaitForApplication(Process process, WaitHandle ready, bool diagnostic)
     {
         Trace("app.ready.wait");
@@ -613,18 +614,34 @@ internal static class DownloadLauncher
             if (process.HasExited)
             {
                 process.WaitForExit();
+                // A reused instance can acknowledge and exit between the first
+                // wait timing out and HasExited becoming true. Re-read the
+                // manual-reset event after exit before rejecting that launch.
+                if (!diagnostic && process.ExitCode == 0 && ready.WaitOne(0))
+                {
+                    Trace("app.ready.received_after_exit");
+                    return 0;
+                }
                 Trace("app.exited_before_ready exit=" + process.ExitCode.ToString(CultureInfo.InvariantCulture));
                 if (diagnostic) return process.ExitCode;
                 throw new LauncherFailure(9, "설치된 앱의 시작을 확인하지 못했습니다. 실행 중인 작업을 확인한 뒤 다시 시도하세요.");
             }
-            if (elapsed.Elapsed > TimeSpan.FromSeconds(30))
+            if (elapsed.Elapsed > TimeSpan.FromSeconds(60))
             {
                 Trace("app.ready.timeout");
                 throw new LauncherFailure(9, "설치된 앱의 시작을 확인하지 못했습니다. 실행 중인 작업을 확인한 뒤 다시 시도하세요.");
             }
         }
         Trace("app.ready.received");
-        if (!diagnostic) return 0;
+        if (!diagnostic)
+        {
+            if (process.HasExited && process.ExitCode != 0)
+            {
+                Trace("app.exited_at_ready exit=" + process.ExitCode.ToString(CultureInfo.InvariantCulture));
+                throw new LauncherFailure(9, "설치된 앱의 시작을 확인하지 못했습니다. 실행 중인 작업을 확인한 뒤 다시 시도하세요.");
+            }
+            return 0;
+        }
         Trace("app.diagnostic.wait");
         process.WaitForExit(); // Also drains asynchronous stdout/stderr callbacks.
         Trace("app.diagnostic.exit=" + process.ExitCode.ToString(CultureInfo.InvariantCulture));

@@ -9,11 +9,12 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from localweb import windows_shell as shell
 
@@ -39,6 +40,7 @@ class InstalledServerTests(unittest.TestCase):
             "Aruba2930FLocalWeb",
             "Local\\Aruba2930FLocalWeb.App",
             "Aruba 2930F 로컬 웹",
+            "Local\\Aruba2930FLocalWeb.Download.",
         )
         self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.root)}))
 
@@ -116,6 +118,127 @@ class InstalledServerTests(unittest.TestCase):
         )
         self.assertEqual(opened[0][1], {"reuse": True})
         self.assertEqual(json.loads((self.data / "server-info.json").read_text())["pid"], 123)
+
+    def test_startup_ack_waits_for_browser_open_and_serving_loop(self):
+        runtime = self.server
+        events = []
+
+        def serve(host, **_):
+            self.assertEqual(events, ["browser"])
+            events.append("serving")
+            with patch.object(host.jobs, "tick_monitor"):
+                host.service_actions()
+                host.service_actions()
+            self.assertEqual(events, ["browser", "serving", "ready"])
+
+        with (
+            patch.object(runtime, "load_product", return_value=self.product),
+            patch.object(runtime.msvcrt, "locking"),
+            patch.object(shell, "_create_mutex", return_value=42),
+            patch.object(shell, "_close_handle"),
+            patch.object(
+                runtime, "open_application", side_effect=lambda *_: events.append("browser")
+            ),
+            patch.object(runtime.LocalServer, "serve_forever", serve),
+        ):
+            runtime.start(self.data, 0, False, startup_ready=lambda: events.append("ready"))
+        self.assertFalse((self.data / "server-info.json").exists())
+
+    def test_browser_failure_cannot_acknowledge_startup(self):
+        runtime = self.server
+        events = []
+        with (
+            patch.object(runtime, "load_product", return_value=self.product),
+            patch.object(runtime.msvcrt, "locking"),
+            patch.object(shell, "_create_mutex", return_value=42),
+            patch.object(shell, "_close_handle"),
+            patch.object(
+                runtime,
+                "open_application",
+                side_effect=shell.ShellError("window_query_failed", "query failed"),
+            ),
+            self.assertRaises(shell.ShellError),
+        ):
+            runtime.start(self.data, 0, False, startup_ready=lambda: events.append("ready"))
+        self.assertEqual(events, [])
+        self.assertFalse((self.data / "server-info.json").exists())
+
+    def test_shutdown_claim_prevents_pending_startup_ack(self):
+        runtime = self.server
+        with runtime.LocalServer(("127.0.0.1", 0), runtime.Handler) as host:
+            notify = Mock()
+            host._startup_ready = notify
+            with host._browser_lock:
+                host._stopping = True
+            host.service_actions()
+            notify.assert_not_called()
+
+    def test_duplicate_ack_follows_successful_existing_window_activation(self):
+        runtime = self.server
+        events = []
+        with (
+            patch.object(runtime, "load_product", return_value=self.product),
+            patch.object(runtime.msvcrt, "locking", side_effect=OSError("already locked")),
+            patch.object(shell, "_create_mutex", return_value=42),
+            patch.object(shell, "_close_handle"),
+            patch.object(
+                runtime, "open_existing", side_effect=lambda *_: events.append("restored")
+            ),
+        ):
+            runtime.start(self.data, 0, False, startup_ready=lambda: events.append("ready"))
+        self.assertEqual(events, ["restored", "ready"])
+
+    def test_validated_download_handoff_owns_failure_dialog(self):
+        runtime = self.server
+        notify = Mock()
+        native = types.SimpleNamespace(user32=types.SimpleNamespace(MessageBoxW=Mock()))
+        with (
+            patch.object(runtime, "load_product", return_value=self.product),
+            patch.object(runtime, "startup_handoff", return_value=nullcontext(notify), create=True),
+            patch.object(runtime, "start", side_effect=RuntimeError("private-token")) as start,
+            patch.object(sys, "stderr", None),
+            patch("ctypes.windll", native, create=True),
+        ):
+            status = runtime.main(["--data-dir", str(self.data), "--no-browser"])
+        self.assertEqual(status, 1)
+        self.assertEqual(start.call_args.args, (self.data, 18765, True))
+        self.assertTrue(callable(start.call_args.kwargs["startup_ready"]))
+        native.user32.MessageBoxW.assert_not_called()
+        notify.assert_not_called()
+        self.assertNotIn("private-token", (self.data / "logs" / "startup.jsonl").read_text())
+
+    def test_runtime_failure_after_ready_keeps_application_error_dialog(self):
+        runtime = self.server
+        notify = Mock()
+        native = types.SimpleNamespace(user32=types.SimpleNamespace(MessageBoxW=Mock()))
+
+        def failed_after_ready(*_, startup_ready):
+            startup_ready()
+            raise RuntimeError("later runtime failure")
+
+        with (
+            patch.object(runtime, "load_product", return_value=self.product),
+            patch.object(runtime, "startup_handoff", return_value=nullcontext(notify), create=True),
+            patch.object(runtime, "start", side_effect=failed_after_ready),
+            patch.object(sys, "stderr", None),
+            patch("ctypes.windll", native, create=True),
+        ):
+            self.assertEqual(runtime.main(["--data-dir", str(self.data)]), 1)
+        notify.assert_called_once_with()
+        native.user32.MessageBoxW.assert_called_once()
+
+    def test_direct_shortcut_keeps_its_failure_dialog(self):
+        runtime = self.server
+        native = types.SimpleNamespace(user32=types.SimpleNamespace(MessageBoxW=Mock()))
+        with (
+            patch.object(runtime, "load_product", return_value=self.product),
+            patch.object(runtime, "startup_handoff", return_value=nullcontext(None), create=True),
+            patch.object(runtime, "start", side_effect=RuntimeError("failure")),
+            patch.object(sys, "stderr", None),
+            patch("ctypes.windll", native, create=True),
+        ):
+            self.assertEqual(runtime.main(["--data-dir", str(self.data)]), 1)
+        native.user32.MessageBoxW.assert_called_once()
 
     def test_failed_start_has_redacted_log_and_nonzero_exit_without_traceback(self):
         runtime = self.server
