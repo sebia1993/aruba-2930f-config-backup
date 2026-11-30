@@ -339,6 +339,18 @@ CI637에서 독립 합성 페이지의 본문 쓰기는 성공했으나 JavaScri
 참고: [Chromium Windows 자식 프로세스 로깅](https://chromium.googlesource.com/chromium/src/+/main/content/browser/child_process_launcher_helper_win.cc),
 [Chromium sandbox launch result](https://chromium.googlesource.com/chromium/src/sandbox/+/974cb223bd024249acc0b79c738ef358ccab71a5/policy/win/sandbox_win.cc).
 
+CI638에서도 합성 HTML 본문은 전송됐지만 JavaScript callback은 없었고 브라우저 로그의
+인식된 오류는 0건이었다. 로그 분류 결과만으로 자식 프로세스 시작 실패나 원인을
+확정하지 않는다. 다음 진단은 실제 표준 사용자 시험 시작 전에 호스트에서 WMI
+Win32_ProcessStartTrace / Win32_ProcessStopTrace를 구독한다. msedge.exe 및
+해당 세션으로 범위를 좁히고, receipt에는 정확한 일회용 시험 SID를 검증한
+이벤트의 PID, 부모 PID, UTC 시각, 종료 상태만 종류별 최대 256건 남긴다.
+원문 이벤트, 명령줄, URL 및 다른 사용자의 데이터는 보존하지 않는다.
+구독 실패·관측 누락은 진단 한계로 기록하며, 이벤트 부재를 renderer 미생성으로
+단정하지 않는다. 실제 제품, 보안, 권한 및 필수 lifecycle 합격 조건은 변경하지 않는다.
+참고: [Microsoft Win32_ProcessStartTrace](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/krnlprov/win32-processstarttrace),
+[Win32_ProcessStopTrace](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/krnlprov/win32-processstoptrace).
+
 ### 사용자 Windows 11 PC에서 확인할 항목
 
 1. Python이 없는 표준 사용자 계정에서 EXE 더블클릭으로 설치·앱 열기.

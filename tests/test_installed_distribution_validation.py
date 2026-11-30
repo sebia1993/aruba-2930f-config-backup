@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -327,3 +328,56 @@ def test_edge_log_summary_reads_bounded_tail(tmp_path):
     summary = fixture.edge_log_summary(path)
     assert summary["truncated"]
     assert summary["codes"] == [{"source": "sandbox_win", "kind": "launch_result", "value": 9}]
+
+
+def test_host_edge_trace_filters_exact_identity_and_uint32_exit_status():
+    pwsh = shutil.which("pwsh")
+    if not pwsh or fixture.os.name != "nt":
+        pytest.skip("Native PowerShell SecurityIdentifier and parser require Windows")
+    host = Path(__file__).resolve().parents[1] / "tools/hosted_standard_user_validation.ps1"
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile('__HOST__', [ref]$tokens, [ref]$errors)
+if ($errors.Count -ne 0) { throw 'Host script has parse errors' }
+$fn = $ast.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -ceq 'Convert-FixtureEdgeTraceEvent'
+}, $true)
+if (!$fn) { throw 'Missing trace event converter' }
+. ([scriptblock]::Create($fn.Extent.Text))
+$expected = 'S-1-5-21-1-2-3-1003'
+$identity = [Security.Principal.SecurityIdentifier]::new($expected)
+$bytes = [byte[]]::new($identity.BinaryLength)
+$identity.GetBinaryForm($bytes, 0)
+$item = @{ ProcessName='msedge.exe'; SessionID=2; Sid=$bytes; ProcessID=12;
+           ParentProcessID=9; TIME_CREATED=[datetime]::UtcNow.ToFileTimeUtc();
+           ExitStatus=[uint32]3221225506; CommandLine='synthetic-private' }
+$start = Convert-FixtureEdgeTraceEvent $item $expected 2 'start'
+$stop = Convert-FixtureEdgeTraceEvent $item $expected 2 'stop'
+$wrong = Convert-FixtureEdgeTraceEvent $item 'S-1-5-21-1-2-3-1004' 2 'stop'
+$wrongSession = Convert-FixtureEdgeTraceEvent $item $expected 3 'stop'
+$item.Remove('ExitStatus')
+$missing = Convert-FixtureEdgeTraceEvent $item $expected 2 'stop'
+$item.Remove('Sid')
+$missingSid = Convert-FixtureEdgeTraceEvent $item $expected 2 'start'
+@{start=$start; stop=$stop; wrong=$wrong; wrongSession=$wrongSession;
+  missing=$missing; missingSid=$missingSid} | ConvertTo-Json -Depth 5 -Compress
+""".replace("__HOST__", str(host).replace("'", "''"))
+    completed = fixture.subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    report = json.loads(completed.stdout)
+    assert report["start"]["pid"] == 12
+    assert "exit_status" not in report["start"]
+    assert report["stop"]["exit_status"] == 3221225506
+    assert report["stop"]["exit_status_hex"] == "0xC0000022"
+    assert all(report[key] is None for key in ("wrong", "wrongSession", "missing", "missingSid"))
+    assert "synthetic-private" not in completed.stdout
+

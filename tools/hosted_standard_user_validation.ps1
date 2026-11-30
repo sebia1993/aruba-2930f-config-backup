@@ -49,10 +49,38 @@ $desktopAclRestored = $false
 $namespaceLease = $null
 $namespaceAclRestored = $false
 $childLaunches = @()
+$edgeTraceSubscriptions = @{}
+$edgeTrace = @{ scope='exact fixture SID and session; process image name only';
+                starts=@(); stops=@(); truncated=$false; registration_errors=@();
+                collection_errors=@(); observed_only=$true }
 $expectedHashes = @{
     installer = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
     previous = (Get-FileHash -LiteralPath $previousPath -Algorithm SHA256).Hash.ToLowerInvariant()
     newer = (Get-FileHash -LiteralPath $newerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+# Diagnostic only: retain exact fixture identity and fixed numeric fields.
+function Convert-FixtureEdgeTraceEvent {
+    param($Item, [string]$ExpectedSid, [uint32]$SessionId, [string]$Kind)
+    if ($Kind -cnotin @('start','stop') -or $null -eq $Item -or
+        $Item.ProcessName -ine 'msedge.exe' -or $null -eq $Item.SessionID -or
+        $Item.SessionID -ne $SessionId -or !$Item.Sid -or
+        $null -eq $Item.ProcessID -or $null -eq $Item.ParentProcessID -or
+        $null -eq $Item.TIME_CREATED) { return }
+    try {
+        $eventSid = [Security.Principal.SecurityIdentifier]::new([byte[]]$Item.Sid, 0).Value
+        if ($eventSid -cne $ExpectedSid) { return }
+        $record = @{ kind=$Kind; pid=[uint32]$Item.ProcessID;
+                     parent_pid=[uint32]$Item.ParentProcessID;
+                     utc=[datetime]::FromFileTimeUtc([long]$Item.TIME_CREATED).ToString('o') }
+        if ($Kind -ceq 'stop') {
+            if ($null -eq $Item.ExitStatus) { return }
+            $status = [uint32]$Item.ExitStatus
+            $record.exit_status = $status
+            $record.exit_status_hex = ('0x{0:X8}' -f $status)
+        }
+        return $record
+    } catch { return }
 }
 
 # Passing a NULL environment block is intentional. Windows derives the child
@@ -694,6 +722,19 @@ public static class ArubaDistributionFixtureLogon {
         if ($argument.Contains('"') -or $argument.EndsWith('\')) { throw 'Unsafe fixture argument' }
     }
     $commandArguments = ($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    # Subscribe before the actual EXE trial; capture short-lived exits.
+    foreach ($kind in @('start','stop')) {
+        $source = 'ArubaFixtureEdge-' + $kind + '-' + [guid]::NewGuid().ToString('N')
+        $class = if ($kind -eq 'start') { 'Win32_ProcessStartTrace' } else { 'Win32_ProcessStopTrace' }
+        try {
+            $query = "SELECT * FROM $class WHERE ProcessName = 'msedge.exe' AND SessionID = $($namespaceLease.SessionId)"
+            Register-CimIndicationEvent -Namespace root/cimv2 -Query $query -SourceIdentifier $source -ErrorAction Stop | Out-Null
+            $edgeTraceSubscriptions[$kind] = $source
+        } catch {
+            $edgeTrace.registration_errors += $kind
+        }
+    }
+    $edgeTrace.registered_kinds = @($edgeTraceSubscriptions.Keys | Sort-Object)
     $mainLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lifecycle')
     $childLaunches += $mainLaunch
     $exitCode = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
@@ -770,6 +811,39 @@ public static class ArubaDistributionFixtureLogon {
 } catch {
     $hostFailure = $_.Exception.Message
 } finally {
+    # Unsubscribe and drain only our own subscriptions. Never persist raw
+    # events, other users' data, command lines, URLs or browser contents.
+    if ($edgeTraceSubscriptions.Count -gt 0) {
+        Start-Sleep -Milliseconds 300
+        foreach ($kind in @('start','stop')) {
+            if (!$edgeTraceSubscriptions.ContainsKey($kind)) { continue }
+            $source = $edgeTraceSubscriptions[$kind]
+            try {
+                Unregister-Event -SourceIdentifier $source -ErrorAction Stop
+            } catch {
+                $edgeTrace.collection_errors += ($kind + '_unsubscribe')
+            }
+            try {
+                $field = if ($kind -eq 'start') { 'starts' } else { 'stops' }
+                foreach ($entry in @(Get-Event -SourceIdentifier $source -ErrorAction SilentlyContinue)) {
+                    try {
+                        $record = Convert-FixtureEdgeTraceEvent $entry.SourceEventArgs.NewEvent $sid $namespaceLease.SessionId $kind
+                        if ($null -ne $record) {
+                            if ($edgeTrace[$field].Count -lt 256) {
+                                $edgeTrace[$field] += $record
+                            } else {
+                                $edgeTrace.truncated = $true
+                            }
+                        }
+                    } finally {
+                        Remove-Event -EventIdentifier $entry.EventIdentifier -ErrorAction SilentlyContinue
+                    }
+                }
+            } catch {
+                $edgeTrace.collection_errors += ($kind + '_read')
+            }
+        }
+    }
     # If the orchestrator itself timed out or failed before taking its snapshot,
     # run a separate bounded, read-only capture under the SAME standard-user
     # token/profile/desktop. This mode cannot qualify a lifecycle pass, launch an
@@ -900,7 +974,8 @@ public static class ArubaDistributionFixtureLogon {
                             temporary_files_cleanup_deferred=$filesCleanupDeferred;
                             orchestrator_exit_code=$exitCode;
                             remaining_fixture_processes=$remainingFixtureProcesses;
-                            remaining_process_inspection_failed=$processInspectionFailed }
+                            remaining_process_inspection_failed=$processInspectionFailed;
+                            edge_process_trace=$edgeTrace }
     if ($hostDiagnostics) { $final.host_diagnostics = $hostDiagnostics }
     if ($hostDiagnosticFailure) { $final.host_diagnostic_failure = $hostDiagnosticFailure }
     if ($hostFailure) {
