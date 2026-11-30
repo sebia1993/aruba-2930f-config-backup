@@ -56,6 +56,8 @@ $edgeTraceSource = 'Aruba2930FEdgeStop-' + [guid]::NewGuid().ToString('N')
 $edgeTraceRegistered = $false
 $edgeTraceError = $null
 $edgeProcessStops = @()
+$fixtureStartUtc = [DateTime]::UtcNow.AddSeconds(-2)
+$failureEventLogSummary = @()
 $childLaunches = @()
 $expectedHashes = @{
     installer = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -146,6 +148,9 @@ public static class ArubaDistributionFixtureLogon {
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsProcessInJob(IntPtr process, IntPtr job, [MarshalAs(UnmanagedType.Bool)] out bool result);
     // Runtime-bound native entrypoint documented by Microsoft. If unavailable,
     // the fixture fails; it never creates or falls back to another namespace.
     [DllImport("ntdll.dll", ExactSpelling = true)]
@@ -259,6 +264,7 @@ public static class ArubaDistributionFixtureLogon {
         public string Purpose { get; private set; }
         public uint ProcessId { get; internal set; }
         public bool StartedSuspended { get; internal set; }
+        public bool ChildInJob { get; internal set; }
         public bool TokenUserMatches { get; internal set; }
         public bool StandardToken { get; internal set; }
         public bool SessionMatches { get; internal set; }
@@ -632,6 +638,8 @@ public static class ArubaDistributionFixtureLogon {
                 created = true;
                 evidence.ProcessId = info.pid;
                 evidence.StartedSuspended = true;
+                bool inJob;
+                if (IsProcessInJob(info.process, IntPtr.Zero, out inJob)) evidence.ChildInJob = inJob;
             } finally { Marshal.ZeroFreeGlobalAllocUnicode(clear); }
 
             // Query the token of this exact suspended child, never a second
@@ -964,6 +972,27 @@ public static class ArubaDistributionFixtureLogon {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         $filesCleanupDeferred = Test-Path -LiteralPath $root
     }
+    if ($hostFailure) {
+        foreach ($logName in @('Microsoft-Windows-AppModel-Runtime/Admin', 'Application')) {
+            try {
+                $events = @(Get-WinEvent -FilterHashtable @{ LogName=$logName; StartTime=$fixtureStartUtc } -MaxEvents 12 -ErrorAction SilentlyContinue)
+                foreach ($ev in $events) {
+                    if ($logName -eq 'Application' -and $ev.ProviderName -notin @('Application Error', 'Windows Error Reporting', 'Microsoft-Windows-AppModel-Runtime')) {
+                        continue
+                    }
+                    $hexMatches = @([regex]::Matches([string]$ev.Message, '0x[0-9A-Fa-f]{8}') | ForEach-Object { $_.Value } | Select-Object -Unique -First 8)
+                    $failureEventLogSummary += @{
+                        log = $logName
+                        id = [int]$ev.Id
+                        level = [int]$ev.Level
+                        provider = [string]$ev.ProviderName
+                        time_utc = $ev.TimeCreated.ToUniversalTime().ToString('o')
+                        hex_codes = $hexMatches
+                    }
+                }
+            } catch { }
+        }
+    }
     $final = Get-Content -LiteralPath $outputPath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
     $final.host_fixture = @{ github_hosted=$hosted; explicitly_opted_in=[bool]$AllowNonHostedFixture;
                             desktop_name=$(if ($desktopLease) { $desktopLease.DesktopName } else { $null });
@@ -989,6 +1018,7 @@ public static class ArubaDistributionFixtureLogon {
                             edge_process_stop_trace_registered=$edgeTraceRegistered;
                             edge_process_stop_trace_error=$edgeTraceError;
                             edge_process_stops=$edgeProcessStops;
+                            failure_event_log_summary=$failureEventLogSummary;
                             profile_cleanup_deferred_until_runner_teardown=$profileCleanupDeferred;
                             account_cleanup_deferred=$accountCleanupDeferred;
                             temporary_files_cleanup_deferred=$filesCleanupDeferred;

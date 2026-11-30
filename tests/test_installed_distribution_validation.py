@@ -245,3 +245,72 @@ def test_minidump_exception_codes_extracts_only_hex_codes(tmp_path):
     codes = fixture.minidump_exception_codes(reports)
     assert codes == ["0x80000003", "no_exception_stream", "invalid_header"]
     assert "synthetic-private" not in json.dumps(codes)
+
+
+def test_minidump_crashpad_summary_allowlists_keys_and_drops_pii(tmp_path):
+    import struct
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    buf = bytearray()
+
+    def write_utf8(text: str) -> int:
+        rva = len(buf)
+        raw = text.encode("utf-8")
+        buf.extend(struct.pack("<I", len(raw)) + raw)
+        return rva
+
+    # Reserve 32-byte header + 12-byte directory entry + 52-byte CrashpadInfo
+    buf.extend(b"\x00" * (32 + 12 + 52))
+    k_ptype, v_ptype = write_utf8("ptype"), write_utf8("browser")
+    k_sbox, v_sbox = write_utf8("sbox-error"), write_utf8("17")
+    k_url, v_url = write_utf8("url"), write_utf8("http://127.0.0.1/start/synthetic-private")
+    k_path, v_path = write_utf8("sbox-path"), write_utf8(r"C:\Users\synthetic-private\file")
+    simp_rva = len(buf)
+    buf.extend(
+        struct.pack("<I", 4)
+        + struct.pack("<II", k_ptype, v_ptype)
+        + struct.pack("<II", k_sbox, v_sbox)
+        + struct.pack("<II", k_url, v_url)
+        + struct.pack("<II", k_path, v_path)
+    )
+    simp_size = len(buf) - simp_rva
+
+    # Module annotation_objects
+    k_mod_err = write_utf8("sandbox_last_error")
+    v_mod_err_rva = len(buf)
+    buf.extend(b"5\x00")
+    ao_rva = len(buf)
+    buf.extend(struct.pack("<I", 1) + struct.pack("<IHHII", k_mod_err, 1, 0, 2, v_mod_err_rva))
+    ao_size = len(buf) - ao_rva
+    mod_info_rva = len(buf)
+    buf.extend(struct.pack("<IIIIIII", 1, 0, 0, 0, 0, ao_size, ao_rva))
+    mod_info_size = len(buf) - mod_info_rva
+    mod_list_rva = len(buf)
+    buf.extend(struct.pack("<I", 1) + struct.pack("<III", 0, mod_info_size, mod_info_rva))
+    mod_list_size = len(buf) - mod_list_rva
+
+    # Fill header, directory, and CrashpadInfo
+    buf[0:32] = struct.pack("<4sIIIIIQ", b"MDMP", 0xA793, 1, 32, 0, 0, 0)
+    buf[32:44] = struct.pack("<III", 0x4B6B0001, 52, 44)
+    buf[44:96] = struct.pack(
+        "<I16s16sIIII",
+        1,
+        b"\x00" * 16,
+        b"\x00" * 16,
+        simp_size,
+        simp_rva,
+        mod_list_size,
+        mod_list_rva,
+    )
+    (reports / "dump.dmp").write_bytes(bytes(buf))
+
+    summary = fixture.minidump_crashpad_summary(reports)
+    assert len(summary) == 1
+    assert summary[0]["status"] == "ok"
+    assert summary[0]["safe_annotations"] == {
+        "ptype": "browser",
+        "sbox-error": "17",
+        "sandbox_last_error": "5",
+    }
+    assert "synthetic-private" not in json.dumps(summary)

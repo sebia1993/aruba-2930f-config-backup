@@ -171,6 +171,211 @@ def minidump_exception_codes(reports_dir: Path, limit: int = 8) -> list[str]:
     return codes
 
 
+_SAFE_CRASHPAD_KEYS = frozenset(
+    {
+        "ptype",
+        "ver",
+        "channel",
+        "prod",
+        "plat",
+        "sbox-error",
+        "sbox_error",
+        "sbox-last-error",
+        "sbox_last_error",
+        "sandbox-error",
+        "sandbox_error",
+        "sandbox-last-error",
+        "sandbox_last_error",
+        "last-error",
+        "last_error",
+        "win32-error",
+        "win32_error",
+        "error-code",
+        "error_code",
+        "ntstatus",
+        "hresult",
+        "exit-code",
+        "exit_code",
+        "crash-reason",
+        "crash_reason",
+        "gpu-gl-vendor",
+        "gpu-gl-renderer",
+        "process-type",
+        "process_type",
+        "dump-without-crashing",
+        "os-version",
+        "edge-version",
+        "msedge-version",
+    }
+)
+
+
+def _read_minidump_utf8(stream, size: int, rva: int) -> str | None:
+    if rva <= 0 or rva + 4 > size:
+        return None
+    stream.seek(rva)
+    raw_len = stream.read(4)
+    if len(raw_len) < 4:
+        return None
+    (length,) = struct.unpack("<I", raw_len)
+    if length > 256 or rva + 4 + length > size:
+        return None
+    return stream.read(length).decode("utf-8", errors="replace")
+
+
+def _safe_crashpad_key(name: str | None) -> str | None:
+    if not name or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name):
+        return None
+    return name
+
+
+def _safe_crashpad_value(key: str, value: str | None) -> str | None:
+    if not value:
+        return None
+    lowered = key.casefold()
+    if lowered not in _SAFE_CRASHPAD_KEYS and not any(
+        token in lowered
+        for token in ("sbox", "sandbox", "error", "status", "hresult", "exit", "reason")
+    ):
+        return None
+    cleaned = value.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.: +-]{1,96}", cleaned):
+        return None
+    return cleaned
+
+
+def _summarize_single_minidump(path: Path) -> dict[str, object]:
+    entry: dict[str, object] = {"annotation_keys": [], "safe_annotations": {}}
+    try:
+        size = path.stat().st_size
+        if size < 32 or size > 64 * 1024 * 1024:
+            entry["status"] = "invalid_size"
+            return entry
+        with path.open("rb") as stream:
+            header = stream.read(16)
+            if len(header) < 16:
+                entry["status"] = "truncated"
+                return entry
+            signature, _ver, num_streams, directory_rva = struct.unpack("<4sIII", header)
+            if signature != b"MDMP" or num_streams > 256 or directory_rva + num_streams * 12 > size:
+                entry["status"] = "invalid_header"
+                return entry
+            stream.seek(directory_rva)
+            directory = stream.read(num_streams * 12)
+            if len(directory) < num_streams * 12:
+                entry["status"] = "truncated"
+                return entry
+            cp_rva = 0
+            for offset in range(0, len(directory), 12):
+                stream_type, data_size, rva = struct.unpack_from("<III", directory, offset)
+                if stream_type == 0x4B6B0001 and data_size >= 52 and rva + 52 <= size:
+                    cp_rva = rva
+                    break
+            if not cp_rva:
+                entry["status"] = "no_crashpad_info"
+                return entry
+            stream.seek(cp_rva)
+            cp_header = stream.read(52)
+            _, _, _, simp_size, simp_rva, mod_size, mod_rva = struct.unpack(
+                "<I16s16sIIII", cp_header
+            )
+            keys: set[str] = set()
+            safe_values: dict[str, str] = {}
+
+            def record_kv(raw_k: str | None, raw_v: str | None) -> None:
+                k = _safe_crashpad_key(raw_k)
+                if not k:
+                    return
+                if len(keys) < 48:
+                    keys.add(k)
+                v = _safe_crashpad_value(k, raw_v)
+                if v is not None and len(safe_values) < 24:
+                    safe_values[k] = v
+
+            def read_simple_dict(dict_rva: int, dict_size: int) -> None:
+                if dict_rva <= 0 or dict_size < 4 or dict_rva + 4 > size:
+                    return
+                stream.seek(dict_rva)
+                raw_count = stream.read(4)
+                if len(raw_count) < 4:
+                    return
+                (count,) = struct.unpack("<I", raw_count)
+                count = min(count, 128)
+                if dict_rva + 4 + count * 8 > size:
+                    return
+                pairs = stream.read(count * 8)
+                for idx in range(0, len(pairs), 8):
+                    k_rva, v_rva = struct.unpack_from("<II", pairs, idx)
+                    record_kv(
+                        _read_minidump_utf8(stream, size, k_rva),
+                        _read_minidump_utf8(stream, size, v_rva),
+                    )
+
+            read_simple_dict(simp_rva, simp_size)
+            if mod_rva > 0 and mod_size >= 4 and mod_rva + 4 <= size:
+                stream.seek(mod_rva)
+                raw_mcount = stream.read(4)
+                if len(raw_mcount) == 4:
+                    (mcount,) = struct.unpack("<I", raw_mcount)
+                    mcount = min(mcount, 128)
+                    if mod_rva + 4 + mcount * 12 <= size:
+                        links = stream.read(mcount * 12)
+                        for idx in range(0, len(links), 12):
+                            _mod_idx, info_size, info_rva = struct.unpack_from("<III", links, idx)
+                            if info_rva <= 0 or info_size < 20 or info_rva + 20 > size:
+                                continue
+                            stream.seek(info_rva)
+                            mod_hdr = stream.read(min(info_size, 28))
+                            if len(mod_hdr) >= 20:
+                                _, _, _, ms_size, ms_rva = struct.unpack_from("<IIIII", mod_hdr, 0)
+                                read_simple_dict(ms_rva, ms_size)
+                            if len(mod_hdr) >= 28:
+                                ao_size, ao_rva = struct.unpack_from("<II", mod_hdr, 20)
+                                if ao_rva > 0 and ao_size >= 4 and ao_rva + 4 <= size:
+                                    stream.seek(ao_rva)
+                                    raw_acount = stream.read(4)
+                                    if len(raw_acount) == 4:
+                                        (acount,) = struct.unpack("<I", raw_acount)
+                                        acount = min(acount, 128)
+                                        if ao_rva + 4 + acount * 16 <= size:
+                                            ann_bytes = stream.read(acount * 16)
+                                            for aidx in range(0, len(ann_bytes), 16):
+                                                n_rva, a_type, _res, v_size, v_rva = (
+                                                    struct.unpack_from("<IHHII", ann_bytes, aidx)
+                                                )
+                                                name = _read_minidump_utf8(stream, size, n_rva)
+                                                val = None
+                                                if (
+                                                    a_type == 1
+                                                    and 0 < v_size <= 256
+                                                    and v_rva + v_size <= size
+                                                ):
+                                                    stream.seek(v_rva)
+                                                    val = (
+                                                        stream.read(v_size)
+                                                        .rstrip(b"\x00")
+                                                        .decode("utf-8", errors="replace")
+                                                    )
+                                                record_kv(name, val)
+            entry["status"] = "ok"
+            entry["annotation_keys"] = sorted(keys)
+            entry["safe_annotations"] = safe_values
+    except OSError:
+        entry["status"] = "unreadable"
+    return entry
+
+
+def minidump_crashpad_summary(reports_dir: Path, limit: int = 8) -> list[dict[str, object]]:
+    """Extract only fixed-allowlist numeric/enum crash keys from CrashpadInfo streams; zero PII."""
+    if not reports_dir.is_dir():
+        return []
+    candidates = sorted(
+        (entry for entry in reports_dir.iterdir() if entry.suffix.casefold() == ".dmp"),
+        key=lambda entry: entry.name,
+    )[:limit]
+    return [_summarize_single_minidump(path) for path in candidates]
+
+
 def edge_argument_evidence(arguments, executable, expected_executable, profile, app_url):
     """Only enums/booleans leave this comparison of transient process arguments."""
 
@@ -1701,6 +1906,7 @@ class Trial:
                     else 0
                 )
                 sample["crashpad_exception_codes"] = minidump_exception_codes(reports)
+                sample["crashpad_summary"] = minidump_crashpad_summary(reports)
                 sample["profile_default_dir_exists"] = (self.browser_profile / "Default").is_dir()
             except Exception as error:
                 sample["window_inspection_error"] = diagnostic_error(error)
