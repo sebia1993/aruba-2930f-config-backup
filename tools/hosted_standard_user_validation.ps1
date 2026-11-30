@@ -55,6 +55,9 @@ $windowStationsNamespaceAclRestored = $false
 $sessionRootLease = $null
 $sessionRootAclRestored = $false
 $sessionRootLeaseError = $null
+$restrictedNamespaceLease = $null
+$restrictedNamespaceAclRestored = $false
+$restrictedNamespaceLeaseError = $null
 $edgeTraceSource = 'Aruba2930FEdgeStop-' + [guid]::NewGuid().ToString('N')
 $edgeTraceRegistered = $false
 $edgeTraceError = $null
@@ -354,6 +357,7 @@ public static class ArubaDistributionFixtureLogon {
             throw new InvalidOperationException("Invalid fixture namespace session");
         if (relativeDirectory != "" &&
             relativeDirectory != "BaseNamedObjects" &&
+            relativeDirectory != "BaseNamedObjects\\Restricted" &&
             relativeDirectory != "AppContainerNamedObjects" &&
             relativeDirectory != "Windows\\WindowStations")
             throw new ArgumentException("Unsupported session namespace directory");
@@ -437,6 +441,7 @@ public static class ArubaDistributionFixtureLogon {
         private byte[] original, applied;
         private SecurityIdentifier fixtureSid;
         private readonly List<string> logonSids = new List<string>();
+        private readonly int fixtureUserMask;
         private readonly int leaseAccessMask;
         private readonly bool grantInheritAll;
         private bool changed;
@@ -447,12 +452,11 @@ public static class ArubaDistributionFixtureLogon {
         public string[] GrantedLogonSids { get { return logonSids.ToArray(); } }
         public string[] OriginalLogonAceMasks { get; private set; }
         public string[] OriginalDaclSummary { get; private set; }
-        // READ_CONTROL plus query, traverse, object creation and subdirectory
-        // creation (GENERIC_READ | GENERIC_WRITE for an Object Manager directory).
-        // Matches Windows csrss.exe native logon ACE (0x0002000F:flags=0x00) on
-        // BaseNamedObjects and AppContainerNamedObjects, paired with InheritOnly
-        // GENERIC_ALL (0x10000000:flags=0x0B) for child objects created inside.
+        // Mirrors Windows csrss.exe native session directory DACL entries:
+        // - interactive user SID: 0x000F000F:flags=0x00 (DIRECTORY_ALL_ACCESS)
+        // - logon SID: 0x0002000F:flags=0x00 + 0x10000000:flags=0x0B (InheritOnly)
         public const int AccessMask = 0x0002000F;
+        public const int DirectoryAllAccessMask = 0x000F000F;
         public const int InheritAllAccessMask = 0x10000000;
         public const AceFlags InheritOnlyAllFlags = AceFlags.ObjectInherit | AceFlags.ContainerInherit | AceFlags.InheritOnly;
         // Read/traverse-only mask for \Sessions\<N> root directory.
@@ -502,9 +506,10 @@ public static class ArubaDistributionFixtureLogon {
             return rows.ToArray();
         }
 
-        internal NamespaceLease(string sid, string relativeDirectory, int mask, bool inheritAll) {
+        internal NamespaceLease(string sid, string relativeDirectory, int userMask, int logonMask, bool inheritAll) {
             fixtureSid = new SecurityIdentifier(sid);
-            leaseAccessMask = mask;
+            fixtureUserMask = userMask;
+            leaseAccessMask = logonMask;
             grantInheritAll = inheritAll;
             SessionId = CurrentInteractiveSession();
             DirectoryName = relativeDirectory.Length == 0
@@ -524,8 +529,8 @@ public static class ArubaDistributionFixtureLogon {
             }
         }
 
-        private byte[] WithLeaseAces(byte[] baseline, SecurityIdentifier sid) {
-            byte[] updated = WithFixtureAce(baseline, sid, leaseAccessMask, AceFlags.None);
+        private byte[] WithLeaseAces(byte[] baseline, SecurityIdentifier sid, int mask) {
+            byte[] updated = WithFixtureAce(baseline, sid, mask, AceFlags.None);
             if (grantInheritAll) {
                 updated = WithFixtureAce(updated, sid, InheritAllAccessMask, InheritOnlyAllFlags);
             }
@@ -535,7 +540,7 @@ public static class ArubaDistributionFixtureLogon {
         public void Apply() {
             if (directory == IntPtr.Zero) throw new ObjectDisposedException("NamespaceLease");
             if (changed || Granted) throw new InvalidOperationException("Namespace lease cannot be applied twice");
-            byte[] updated = WithLeaseAces(original, fixtureSid);
+            byte[] updated = WithLeaseAces(original, fixtureSid, fixtureUserMask);
             changed = true; // Even a failed write must attempt restoration.
             Restored = false;
             WriteNamespaceDacl(directory, updated);
@@ -548,7 +553,7 @@ public static class ArubaDistributionFixtureLogon {
             if (!Granted || directory == IntPtr.Zero) throw new InvalidOperationException("Namespace lease is not active");
             if (logonSids.Contains(sid.Value)) return;
             VerifyNamespaceDacl(directory, applied);
-            byte[] updated = WithLeaseAces(applied, sid);
+            byte[] updated = WithLeaseAces(applied, sid, leaseAccessMask);
             WriteNamespaceDacl(directory, updated);
             VerifyNamespaceDacl(directory, updated);
             applied = updated;
@@ -570,19 +575,23 @@ public static class ArubaDistributionFixtureLogon {
     }
 
     public static NamespaceLease OpenSessionRootLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "", NamespaceLease.ReadTraverseAccessMask, false);
+        return new NamespaceLease(fixtureSid, "", NamespaceLease.ReadTraverseAccessMask, NamespaceLease.ReadTraverseAccessMask, false);
     }
 
     public static NamespaceLease OpenNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "BaseNamedObjects", NamespaceLease.AccessMask, true);
+        return new NamespaceLease(fixtureSid, "BaseNamedObjects", NamespaceLease.DirectoryAllAccessMask, NamespaceLease.AccessMask, true);
+    }
+
+    public static NamespaceLease OpenRestrictedNamespaceLease(string fixtureSid) {
+        return new NamespaceLease(fixtureSid, "BaseNamedObjects\\Restricted", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false);
     }
 
     public static NamespaceLease OpenAppContainerNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "AppContainerNamedObjects", NamespaceLease.AccessMask, true);
+        return new NamespaceLease(fixtureSid, "AppContainerNamedObjects", NamespaceLease.DirectoryAllAccessMask, NamespaceLease.AccessMask, true);
     }
 
     public static NamespaceLease OpenWindowStationsNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "Windows\\WindowStations", NamespaceLease.AccessMask, false);
+        return new NamespaceLease(fixtureSid, "Windows\\WindowStations", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false);
     }
 
     public sealed class DesktopLease : IDisposable {
@@ -697,12 +706,14 @@ public static class ArubaDistributionFixtureLogon {
                            string executable, string arguments, string directory,
                            DesktopLease gui, NamespaceLease space, NamespaceLease appContainerSpace,
                            NamespaceLease windowStationsSpace, NamespaceLease sessionRootSpace,
+                           NamespaceLease restrictedSpace,
                            string fixtureSid, ChildLaunchEvidence evidence, uint timeout) {
         if (gui == null || space == null || appContainerSpace == null || windowStationsSpace == null ||
             evidence == null || CurrentInteractiveSession() != space.SessionId ||
             appContainerSpace.SessionId != space.SessionId ||
             windowStationsSpace.SessionId != space.SessionId ||
-            (sessionRootSpace != null && sessionRootSpace.SessionId != space.SessionId))
+            (sessionRootSpace != null && sessionRootSpace.SessionId != space.SessionId) ||
+            (restrictedSpace != null && restrictedSpace.SessionId != space.SessionId))
             throw new InvalidOperationException("Active fixture object leases are required before logon");
         var startup = new StartupInfo();
         startup.cb = (uint)Marshal.SizeOf(typeof(StartupInfo));
@@ -731,6 +742,9 @@ public static class ArubaDistributionFixtureLogon {
             }
             space.AddLogonSid(logonSid);
             evidence.NamespaceLogonAccessGranted = true;
+            if (restrictedSpace != null && restrictedSpace.Granted) {
+                restrictedSpace.AddLogonSid(logonSid);
+            }
             appContainerSpace.AddLogonSid(logonSid);
             evidence.AppContainerNamespaceLogonAccessGranted = true;
             windowStationsSpace.AddLogonSid(logonSid);
@@ -819,6 +833,16 @@ public static class ArubaDistributionFixtureLogon {
         }
     }
     try {
+        $restrictedNamespaceLease = [ArubaDistributionFixtureLogon]::OpenRestrictedNamespaceLease($sid)
+        $restrictedNamespaceLease.Apply()
+    } catch {
+        $restrictedNamespaceLeaseError = $_.Exception.GetType().Name + ':' + $_.Exception.Message
+        if ($null -ne $restrictedNamespaceLease) {
+            try { $restrictedNamespaceLease.Dispose() } catch { }
+            $restrictedNamespaceLease = $null
+        }
+    }
+    try {
         Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName = 'msedge.exe'" `
             -SourceIdentifier $edgeTraceSource -ErrorAction Stop | Out-Null
         $edgeTraceRegistered = $true
@@ -840,7 +864,7 @@ public static class ArubaDistributionFixtureLogon {
     $childLaunches += $mainLaunch
     $exitCode = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
         $python, $commandArguments, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
-        $windowStationsNamespaceLease, $sessionRootLease, $sid, $mainLaunch, [uint32]($TimeoutSeconds * 1000))
+        $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $sid, $mainLaunch, [uint32]($TimeoutSeconds * 1000))
     if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) {
         throw "No standard-user lifecycle evidence was produced (exit $exitCode)"
     }
@@ -943,7 +967,7 @@ public static class ArubaDistributionFixtureLogon {
                 $childLaunches += $diagnosticLaunch
                 $diagnosticExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
                     $python, $diagnosticCommand, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
-                    $windowStationsNamespaceLease, $sessionRootLease, $sid, $diagnosticLaunch, 90000)
+                    $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $sid, $diagnosticLaunch, 90000)
                 if (Test-Path -LiteralPath $diagnosticReceipt -PathType Leaf) {
                     $hostDiagnostics = Get-Content -LiteralPath $diagnosticReceipt -Raw -Encoding utf8 |
                         ConvertFrom-Json -AsHashtable
@@ -995,6 +1019,15 @@ public static class ArubaDistributionFixtureLogon {
                 }
             }
         } catch { $processInspectionFailed = $true }
+    }
+    if ($null -ne $restrictedNamespaceLease) {
+        try {
+            $restrictedNamespaceLease.Dispose()
+            $restrictedNamespaceAclRestored = $restrictedNamespaceLease.Restored
+            if (!$restrictedNamespaceAclRestored) { throw 'Original Restricted namespace DACL restoration was not verified.' }
+        } catch {
+            $hostFailure = (($hostFailure, $_.Exception.Message) | Where-Object { $_ }) -join '; '
+        }
     }
     if ($null -ne $sessionRootLease) {
         try {
@@ -1110,6 +1143,7 @@ public static class ArubaDistributionFixtureLogon {
                             scoped_namespace_access_granted=($null -ne $namespaceLease -and $namespaceLease.Granted);
                             namespace_logon_sids=@(if ($namespaceLease) { $namespaceLease.GrantedLogonSids });
                             namespace_original_logon_ace_masks=@(if ($namespaceLease) { $namespaceLease.OriginalLogonAceMasks });
+                            namespace_original_dacl_summary=@(if ($namespaceLease) { $namespaceLease.OriginalDaclSummary });
                             original_namespace_dacl_restored=$namespaceAclRestored;
                             appcontainer_namespace_directory=$(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.DirectoryName } else { $null });
                             appcontainer_namespace_access_granted=($null -ne $appContainerNamespaceLease -and $appContainerNamespaceLease.Granted);
@@ -1127,6 +1161,11 @@ public static class ArubaDistributionFixtureLogon {
                             session_root_original_logon_ace_masks=@(if ($sessionRootLease) { $sessionRootLease.OriginalLogonAceMasks });
                             session_root_lease_error=$sessionRootLeaseError;
                             original_session_root_dacl_restored=$sessionRootAclRestored;
+                            restricted_namespace_directory=$(if ($restrictedNamespaceLease) { $restrictedNamespaceLease.DirectoryName } else { $null });
+                            restricted_namespace_access_granted=($null -ne $restrictedNamespaceLease -and $restrictedNamespaceLease.Granted);
+                            restricted_original_dacl_summary=@(if ($restrictedNamespaceLease) { $restrictedNamespaceLease.OriginalDaclSummary });
+                            restricted_namespace_lease_error=$restrictedNamespaceLeaseError;
+                            original_restricted_namespace_dacl_restored=$restrictedNamespaceAclRestored;
                             edge_process_stop_trace_registered=$edgeTraceRegistered;
                             edge_process_stop_trace_error=$edgeTraceError;
                             edge_process_stops=$edgeProcessStops;
