@@ -55,6 +55,49 @@ def atomic_json(path: Path, value):
     pending.replace(path)
 
 
+def diagnostic_text(value, limit=8192):
+    """Keep bounded installer evidence without copying URLs or secret-bearing lines."""
+    result = []
+    for line in str(value).splitlines():
+        if re.search(
+            r"(?i)command\s*line|arguments|password|passwd|credential|authorization|"
+            r"cookie|csrf|\btoken\b|\bsecret\b|/start/|--app=|--user-data-dir|"
+            r"비밀번호|자격.?증명",
+            line,
+        ):
+            result.append("[sensitive diagnostic line omitted]")
+        else:
+            result.append(re.sub(r"(?i)https?://[^\s\"<>]+", "[URL omitted]", line))
+    text = "\n".join(result)
+    return text[:limit] + ("\n[truncated]" if len(text) > limit else "")
+
+
+def diagnostic_error(error):
+    return {
+        "type": type(error).__name__,
+        "errno": getattr(error, "errno", None),
+        "winerror": getattr(error, "winerror", None),
+        "message": diagnostic_text(str(error), 2048),
+    }
+
+
+def observed_file(path, root):
+    """Read metadata only within a known fixture directory; never follow an escape."""
+    value = {"path": diagnostic_text(str(path), 1024)}
+    try:
+        if not path.resolve().is_relative_to(root.resolve()):
+            return {**value, "outside_fixture_root": True}
+        info = path.stat()
+        value.update(exists=True, bytes=info.st_size, modified_ns=info.st_mtime_ns)
+        if path.is_file() and info.st_size <= 32 * 1024 * 1024:
+            value["sha256"] = digest(path)
+    except FileNotFoundError:
+        value["exists"] = False
+    except OSError as error:
+        value["error"] = diagnostic_error(error)
+    return value
+
+
 def powershell(script: str):
     import base64
 
@@ -153,6 +196,19 @@ class Windows:
         self.user.IsWindowVisible.argtypes = [wintypes.HWND]
         self.user.IsIconic.argtypes = [wintypes.HWND]
         self.user.IsWindow.argtypes = [wintypes.HWND]
+        self.user.IsHungAppWindow.argtypes = [wintypes.HWND]
+        self.user.GetDlgCtrlID.argtypes = [wintypes.HWND]
+        self.user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        self.user.SendMessageTimeoutW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            ctypes.c_void_p,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        self.user.SendMessageTimeoutW.restype = ctypes.c_ssize_t
         self.user.PostMessageW.argtypes = [
             wintypes.HWND,
             wintypes.UINT,
@@ -161,6 +217,11 @@ class Windows:
         ]
         self.callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         self.user.EnumWindows.argtypes = [self.callback_type, wintypes.LPARAM]
+        self.user.EnumChildWindows.argtypes = [
+            wintypes.HWND,
+            self.callback_type,
+            wintypes.LPARAM,
+        ]
         self._profiles = {}
         self.application_title = None
 
@@ -454,10 +515,12 @@ class Windows:
             if not self.user.IsWindowVisible(hwnd):
                 return True
             kind = ctypes.create_unicode_buffer(256)
-            text = ctypes.create_unicode_buffer(self.user.GetWindowTextLengthW(hwnd) + 1)
             self.user.GetClassNameW(hwnd, kind, len(kind))
+            if kind.value != "#32770":
+                return True
+            text = ctypes.create_unicode_buffer(len(title) + 2)
             self.user.GetWindowTextW(hwnd, text, len(text))
-            if kind.value == "#32770" and text.value == title:
+            if text.value == title:
                 pid = wintypes.DWORD()
                 self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                 candidates.append((int(hwnd), pid.value))
@@ -470,14 +533,143 @@ class Windows:
             raise RuntimeError("More than one installed-application guard dialog appeared")
         return owned[0] if owned else None
 
-    def dismiss_application_dialog(self, dialog):
+    def dialog_controls(self, hwnd, deadline=None):
+        controls = []
+        deadline = deadline if deadline is not None else time.monotonic() + 3
+        completed = True
+
+        @self.callback_type
+        def collect(child, unused):
+            nonlocal completed
+            if len(controls) >= 24 or time.monotonic() >= deadline:
+                completed = False
+                return False
+            if not self.user.IsWindowVisible(child):
+                return True
+            kind = ctypes.create_unicode_buffer(256)
+            self.user.GetClassNameW(child, kind, len(kind))
+            item = {"class": kind.value, "id": self.user.GetDlgCtrlID(child)}
+            # Read text labels and buttons only, never Edit controls or browser
+            # contents. WM_GETTEXT has a deadline even for an unresponsive UI.
+            style = self.user.GetWindowLongW(child, -16) & 0x1F
+            if kind.value == "Button" or (kind.value == "Static" and style in {0, 1, 2, 11, 12}):
+                value = ctypes.create_unicode_buffer(4096)
+                length = ctypes.c_size_t()
+                readable = self.user.SendMessageTimeoutW(
+                    child, 0x000D, len(value), value, 0x0022, 150, ctypes.byref(length)
+                )
+                item["text"] = diagnostic_text(value.value, 4096) if readable else None
+                item["text_read_timed_out_or_failed"] = not bool(readable)
+            controls.append(item)
+            return True
+
+        # EnumChildWindows documents its native return value as unused. Our
+        # callback records deliberate early exit; a destroyed parent is invalid.
+        self.user.EnumChildWindows(hwnd, collect, 0)
+        if not completed or not self.user.IsWindow(hwnd):
+            # Fail closed for acknowledgement: a partial list cannot establish
+            # that IDOK is the only button. Keep the partial evidence visible.
+            controls.append(
+                {
+                    "class": "[incomplete child enumeration]",
+                    "id": None,
+                }
+            )
+        return controls
+
+    def owned_processes(self, expected_sid):
+        if not re.fullmatch(r"S-1(?:-[0-9]+)+", expected_sid):
+            raise RuntimeError("Invalid fixture SID for diagnostic inspection")
+        return powershell(
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+            "$mine = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
+            f"if ($mine -cne '{expected_sid}') {{ throw 'Unexpected diagnostic identity' }}; "
+            "$rows = @(foreach ($p in Get-CimInstance Win32_Process) { "
+            "if ($p.ProcessId -eq $PID) { continue }; "
+            "try { $owner = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction Stop } "
+            "catch { continue }; "
+            "if ($owner.ReturnValue -eq 0 -and $owner.Sid -ceq $mine) { "
+            "@{ pid=[int]$p.ProcessId; parent_pid=[int]$p.ParentProcessId; "
+            "name=$p.Name; executable=$p.ExecutablePath; session_id=[int]$p.SessionId; "
+            "created_utc=$(if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString('o') }); "
+            "thread_count=[int]$p.ThreadCount; handle_count=[int]$p.HandleCount; "
+            "working_set_bytes=[long]$p.WorkingSetSize } } }); "
+            "@{ ownership='exact fixture token SID'; processes=$rows } | ConvertTo-Json -Depth 5 -Compress"
+        )
+
+    def owned_windows(self, processes):
+        owned = {int(item["pid"]): item for item in processes}
+        result = []
+        deadline = time.monotonic() + 5
+
+        @self.callback_type
+        def collect(hwnd, unused):
+            if len(result) >= 100:
+                return False
+            pid = wintypes.DWORD()
+            self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value not in owned:
+                return True
+            kind, title = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(1024)
+            self.user.GetClassNameW(hwnd, kind, len(kind))
+            self.user.GetWindowTextW(hwnd, title, len(title))
+            browser = str(owned[pid.value].get("name", "")).casefold() == "msedge.exe"
+            safe_title = (
+                "[browser title omitted]"
+                if browser and title.value != self.application_title
+                else diagnostic_text(title.value, 1024)
+            )
+            item = {
+                "hwnd": int(hwnd),
+                "pid": pid.value,
+                "class": kind.value,
+                "title": safe_title,
+                "visible": bool(self.user.IsWindowVisible(hwnd)),
+                "minimized": bool(self.user.IsIconic(hwnd)),
+                "unresponsive": bool(self.user.IsHungAppWindow(hwnd)),
+            }
+            if not browser and kind.value == "#32770" and item["visible"]:
+                item["controls"] = self.dialog_controls(hwnd, deadline)
+            result.append(item)
+            return True
+
+        # EnumWindows returns zero if our deliberate size bound stops enumeration.
+        if not self.user.EnumWindows(collect, 0) and len(result) < 100:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return result
+
+    def dismiss_application_dialog(self, dialog, executable, title):
         hwnd, pid = dialog
         process = self.kernel.OpenProcess(0x00101000, False, pid)
         if not process:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
+            # A snapshot can take time. Revalidate the window immediately before
+            # acknowledging it so a recycled HWND cannot target another process.
+            current_pid = wintypes.DWORD()
+            self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(current_pid))
+            kind = ctypes.create_unicode_buffer(256)
+            text = ctypes.create_unicode_buffer(len(title) + 2)
+            self.user.GetClassNameW(hwnd, kind, len(kind))
+            self.user.GetWindowTextW(hwnd, text, len(text))
+            controls = self.dialog_controls(hwnd)
+            if (
+                current_pid.value != pid
+                or not self.user.IsWindowVisible(hwnd)
+                or kind.value != "#32770"
+                or text.value != title
+                or self.image(pid) != executable
+                or [item["id"] for item in controls if item["class"] == "Button"] != [1]
+                or any(item["class"] not in {"Static", "Button"} for item in controls)
+            ):
+                raise RuntimeError("Product error dialog ownership or single-OK layout changed")
             button = self.user.GetDlgItem(hwnd, 1)  # The native guard MessageBox's IDOK.
-            if not button or not self.user.PostMessageW(hwnd, 0x0111, 1, button):
+            self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(current_pid))
+            if (
+                not button
+                or current_pid.value != pid
+                or not self.user.PostMessageW(hwnd, 0x0111, 1, button)
+            ):
                 raise RuntimeError(
                     "Could not acknowledge the installed application's own guard dialog"
                 )
@@ -521,6 +713,141 @@ class Trial:
         self.record["checks"][name] = {"passed": True, **details}
         atomic_json(self.args.output, self.record)
 
+    def capture_diagnostics(self, reason):
+        """Best effort, read-only evidence captured before any graceful cleanup."""
+        snapshot = {
+            "reason": reason,
+            "phase": self.phase,
+            "captured_utc": datetime.now(UTC).isoformat(),
+            "orchestrator_pid": os.getpid(),
+            "public_child_pids": [child.pid for child in self.children],
+            "redaction": "no command lines, browser contents, authentication URLs or data contents",
+        }
+        self.record.setdefault("diagnostics", []).append(snapshot)
+        atomic_json(self.args.output, self.record)
+
+        def section(name, probe):
+            try:
+                snapshot[name] = probe()
+            except Exception as error:
+                snapshot[name] = {"inspection_error": diagnostic_error(error)}
+            atomic_json(self.args.output, self.record)
+
+        if not self.win or not hasattr(self, "install"):
+            snapshot["unavailable"] = "Fixture token and product paths were not initialized"
+            atomic_json(self.args.output, self.record)
+            return
+        section("installation", self.installation_diagnostics)
+        section("safe_log_tails", self.log_diagnostics)
+        section("extracted_setup_candidates", self.setup_diagnostics)
+        section("mutexes", self.mutex_diagnostics)
+        section(
+            "owned_processes",
+            lambda: self.win.owned_processes(self.record["identity"]["sid"]),
+        )
+        processes = snapshot["owned_processes"].get("processes", [])
+        section("owned_windows", lambda: self.win.owned_windows(processes))
+
+    def mutex_diagnostics(self):
+        result = {}
+        names = {
+            "app": self.product["appMutex"],
+            "maintenance": self.product["appMutex"] + ".Maintenance",
+            "download": self.product["downloadMutexPrefix"] + self.record["identity"]["sid"],
+        }
+        for key, name in names.items():
+            try:
+                result[key] = {"exists": self.win.mutex_exists(name)}
+            except OSError as error:
+                result[key] = {"inspection_error": diagnostic_error(error)}
+        return result
+
+    def installation_diagnostics(self):
+        names = (
+            "VERSION.txt",
+            "INSTALLING.txt",
+            "install-manifest.json",
+            "product.json",
+            self.product["applicationExe"],
+            "unins000.exe",
+            "unins000.dat",
+            "server.py",
+            "runtime/python.exe",
+            "runtime/pythonw.exe",
+            "runtime/python314.dll",
+        )
+        state = {"files": [observed_file(self.install / name, self.install) for name in names]}
+        state["shortcut"] = observed_file(self.shortcut, self.shortcut.parent)
+        state["data_lock"] = observed_file(self.data / "instance.lock", self.state_root)
+        for name in ("VERSION.txt", "INSTALLING.txt"):
+            path = self.install / name
+            if path.is_file() and path.stat().st_size < 256:
+                value = path.read_text(encoding="utf-8-sig").strip()
+                state[name] = value if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) else "invalid"
+        registered = self.registration()
+        state["registration"] = (
+            {
+                "present": True,
+                "display_version": diagnostic_text(registered.get("DisplayVersion"), 128),
+                "install_location_matches": Path(registered["InstallLocation"]).resolve()
+                == self.install,
+                "uninstall_command_present": bool(registered.get("UninstallString")),
+            }
+            if registered
+            else {"present": False}
+        )
+        info = self.data / "server-info.json"
+        state["server_info"] = observed_file(info, self.state_root)
+        if info.is_file() and info.stat().st_size < 65536:
+            value = json.loads(info.read_text(encoding="utf-8-sig"))
+            # Never copy launch, authentication material or arbitrary JSON fields.
+            state["server_info"]["fields"] = {
+                key: value[key] for key in ("pid", "port") if isinstance(value.get(key), int)
+            }
+            if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(value.get("version", ""))):
+                state["server_info"]["fields"]["version"] = value["version"]
+            if isinstance(value.get("instance"), str):
+                state["server_info"]["fields"]["instance_sha256"] = hashlib.sha256(
+                    value["instance"].encode()
+                ).hexdigest()
+        return state
+
+    def log_diagnostics(self):
+        folder = self.data / "logs"
+        if not folder.resolve().is_relative_to(self.state_root):
+            return {"outside_fixture_root": True}
+        candidates = []
+        for pattern in ("download-launcher-*.log", "download-setup-*.log", "startup.jsonl*"):
+            candidates.extend(
+                sorted(folder.glob(pattern), key=lambda path: path.stat().st_mtime)[-2:]
+            )
+        result = []
+        for path in candidates:
+            item = observed_file(path, self.state_root)
+            if item.get("exists"):
+                try:
+                    with path.open("rb") as stream:
+                        first = stream.read(4)
+                        stream.seek(max(0, item["bytes"] - 65536))
+                        tail = stream.read(65536)
+                    encoding = "utf-16-le" if first.startswith(b"\xff\xfe") else "utf-8-sig"
+                    lines = tail.decode(encoding, errors="replace").splitlines()[-120:]
+                    item["tail"] = diagnostic_text("\n".join(lines), 24000)
+                    item["tail_only"] = True
+                except OSError as error:
+                    item["read_error"] = diagnostic_error(error)
+            result.append(item)
+        return result
+
+    def setup_diagnostics(self):
+        temporary = Path(os.environ["TEMP"]).resolve()
+        if not temporary.is_relative_to(Path(self.record["identity"]["profile"])):
+            return {"outside_fixture_profile": True}
+        directories = sorted(temporary.glob(self.product["productId"] + "-setup-*"))[-8:]
+        return [
+            observed_file(directory / "Product-Setup.exe", temporary) for directory in directories
+        ]
+
     def invoke(self, executable, *args, expected=0, timeout=150):
         event = {
             "phase": self.phase,
@@ -532,21 +859,44 @@ class Trial:
             "started_utc": datetime.now(UTC).isoformat(),
         }
         started = time.monotonic()
+        self.record["executions"].append(event)
+        atomic_json(self.args.output, self.record)
         try:
             process = subprocess.Popen([str(executable), *args], cwd=str(executable.parent))
             self.children.append(process)
-            try:
-                actual = process.wait(timeout=timeout)
-                event["exit_code"] = actual
-            except subprocess.TimeoutExpired as exc:
-                # Do not kill an installer or the running application to make a test pass.
-                event["timed_out"] = True
-                raise TimeoutError(
-                    "Lifecycle EXE did not finish; fixture process remains " + str(process.pid)
-                ) from exc
+            event["pid"] = process.pid
+            atomic_json(self.args.output, self.record)
+            deadline = started + timeout
+            while process.poll() is None:
+                if time.monotonic() >= deadline:
+                    event["timed_out"] = True
+                    self.capture_diagnostics("public_executable_timeout")
+                    # Do not kill an installer or application to make a test pass.
+                    raise TimeoutError(
+                        "Lifecycle EXE did not finish; fixture process remains " + str(process.pid)
+                    )
+                dialog = self.win.application_dialog(executable, self.product["productName"])
+                if dialog and dialog[1] == process.pid:
+                    controls = self.win.dialog_controls(dialog[0])
+                    event["unexpected_product_dialog"] = {"hwnd": dialog[0], "controls": controls}
+                    self.capture_diagnostics("unexpected_product_error_dialog")
+                    buttons = [item["id"] for item in controls if item["class"] == "Button"]
+                    if buttons == [1] and all(
+                        item["class"] in {"Static", "Button"} for item in controls
+                    ):
+                        event["dialog_acknowledged"] = True
+                        event["exit_code"] = self.win.dismiss_application_dialog(
+                            dialog, executable, self.product["productName"]
+                        )
+                    raise RuntimeError(
+                        "The lifecycle executable displayed a product error dialog; "
+                        f"exit code {event.get('exit_code', 'not observed')}"
+                    )
+                time.sleep(0.2)
+            actual = process.returncode
+            event["exit_code"] = actual
         finally:
             event["elapsed_seconds"] = round(time.monotonic() - started, 6)
-            self.record["executions"].append(event)
             atomic_json(self.args.output, self.record)
         if actual != expected:
             raise RuntimeError(f"Lifecycle EXE exit code was {actual}; expected {expected}")
@@ -707,10 +1057,16 @@ class Trial:
         return info, windows[0]
 
     def stop(self):
+        def stage(name):
+            self.record["shutdown_stage"] = name
+            atomic_json(self.args.output, self.record)
+
+        stage("inspect_server")
         info = self.server()
         if info:
             opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
             base = f"http://127.0.0.1:{info['port']}"
+            stage("authenticate_local_shutdown")
             with opener.open(base + "/start/" + info["launch"], timeout=5) as response:
                 if response.status != 200:
                     raise RuntimeError("Local application authentication did not complete")
@@ -726,29 +1082,36 @@ class Trial:
                     "X-Local-Token": token,
                 },
             )
+            stage("request_local_shutdown")
             with opener.open(request, timeout=10) as response:
                 if not json.load(response).get("stopped"):
                     raise RuntimeError("Application did not accept authenticated shutdown")
+            stage("wait_server_process_exit")
             self.win.wait_process(info["pid"])
+        stage("wait_server_info_removal")
         wait_for(
             "Server instance metadata remained after graceful shutdown",
             lambda: not (self.data / "server-info.json").exists(),
             timeout=25,
         )
+        stage("wait_app_mutex_release")
         wait_for(
             "Installed application host did not release its lifetime guard",
             lambda: not self.win.mutex_exists(self.product["appMutex"]),
             timeout=20,
         )
+        stage("close_owned_browser_windows")
         for hwnd in self.win.windows(self.browser_profile):
             self.win.user.PostMessageW(
                 hwnd, 0x0010, 0, 0
             )  # WM_CLOSE on this fixture's owned Edge app only.
+        stage("wait_owned_browser_windows_closed")
         wait_for(
             "Owned application window did not close",
             lambda: not self.win.windows(self.browser_profile),
             timeout=25,
         )
+        stage("complete")
 
     def seed_sentinels(self):
         root = self.data / "distribution-fixture"
@@ -856,7 +1219,7 @@ class Trial:
         )
         self.verify_sentinels()
 
-    def run(self):
+    def prepare_environment(self):
         self.progress("preflight")
         if sys.platform != "win32" or not self.args.fixture_account:
             raise RuntimeError(
@@ -900,6 +1263,9 @@ class Trial:
             + self.product["appId"]
             + "_is1"
         )
+
+    def run(self):
+        self.prepare_environment()
         if (
             self.install.exists()
             or self.state_root.exists()
@@ -1070,7 +1436,9 @@ class Trial:
             lambda: self.win.application_dialog(self.application, self.product["productName"]),
             timeout=30,
         )
-        guard_exit = self.win.dismiss_application_dialog(dialog)
+        guard_exit = self.win.dismiss_application_dialog(
+            dialog, self.application, self.product["productName"]
+        )
         if (
             guard_exit != 3
             or (self.data / "server-info.json").exists()
@@ -1136,15 +1504,25 @@ class Trial:
 
     def execute(self):
         try:
-            self.run()
+            if self.args.diagnostics_only:
+                self.record["scope"] = "read-only failure evidence; not lifecycle qualification"
+                self.prepare_environment()
+                self.progress("read_only_failure_diagnostics")
+                self.capture_diagnostics("host_fallback")
+                self.record["diagnostic_capture_complete"] = True
+            else:
+                self.run()
         except Exception as exc:
-            message = re.sub(r"/start/[^\s\"']+", "/start/[redacted]", str(exc))
             self.record["failure"] = {
                 "phase": self.phase,
-                "type": type(exc).__name__,
-                "message": message,
+                **diagnostic_error(exc),
             }
             atomic_json(self.args.output, self.record)
+            if not any(item["phase"] == self.phase for item in self.record.get("diagnostics", [])):
+                try:
+                    self.capture_diagnostics("lifecycle_failure")
+                except Exception as inspection:
+                    self.record["diagnostic_capture_error"] = diagnostic_error(inspection)
             if self.ready_for_cleanup:
                 try:
                     self.stop()
@@ -1152,6 +1530,10 @@ class Trial:
                     self.record["cleanup_error"] = (
                         type(cleanup).__name__ + ": graceful fixture shutdown incomplete"
                     )
+                    self.record["cleanup_failure"] = {
+                        "stage": self.record.get("shutdown_stage"),
+                        **diagnostic_error(cleanup),
+                    }
             print(
                 "Windows distribution validation failed in "
                 + self.phase
@@ -1165,6 +1547,8 @@ class Trial:
                 child.pid for child in self.children if child.poll() is None
             ]
             atomic_json(self.args.output, self.record)
+        if self.args.diagnostics_only:
+            return 0 if self.record.get("diagnostic_capture_complete") else 1
         return 0 if self.record["passed"] else 1
 
 
@@ -1175,6 +1559,11 @@ def main():
     parser.add_argument("--expected-user", required=True)
     parser.add_argument("--expected-desktop", required=True)
     parser.add_argument("--fixture-account", action="store_true")
+    parser.add_argument(
+        "--diagnostics-only",
+        action="store_true",
+        help="Capture existing fixture state without launching, stopping or changing the product",
+    )
     return Trial(parser.parse_args()).execute()
 
 

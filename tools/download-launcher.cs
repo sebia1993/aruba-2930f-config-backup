@@ -7,8 +7,11 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -62,6 +65,152 @@ internal static class DownloadLauncher
     {
         internal readonly int Code;
         internal LauncherFailure(int code, string message) : base(message) { Code = code; }
+    }
+
+    // These diagnostics contain fixed stage names, validated versions and error
+    // codes only. In particular, never write argv, exception messages, URLs or
+    // user data. Every operation is best effort and cannot alter launcher policy.
+    private sealed class DiagnosticLog
+    {
+        private const int MaximumTraceBytes = 64 * 1024;
+        private const int MaximumSetupBytes = 4 * 1024 * 1024;
+        private readonly string tracePath;
+        internal readonly string SetupPath;
+
+        private DiagnosticLog(string directory)
+        {
+            string suffix = DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'", CultureInfo.InvariantCulture) +
+                "-" + Guid.NewGuid().ToString("N") + ".log";
+            tracePath = Path.Combine(directory, "download-launcher-" + suffix);
+            SetupPath = Path.Combine(directory, "download-setup-" + suffix);
+            using (var file = new FileStream(tracePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) { }
+            using (var file = new FileStream(SetupPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) { }
+            Prune(directory, "download-launcher-");
+            Prune(directory, "download-setup-");
+        }
+
+        internal static DiagnosticLog Create(string dataDirectory)
+        {
+            try
+            {
+                string directory = Path.Combine(dataDirectory, "logs");
+                AppLauncher.EnsureNoReparsePoints(directory);
+                Directory.CreateDirectory(directory);
+                AppLauncher.EnsureNoReparsePoints(directory);
+                return new DiagnosticLog(directory);
+            }
+            catch { return null; }
+        }
+
+        private static void Prune(string directory, string prefix)
+        {
+            try
+            {
+                string pattern = "^" + Regex.Escape(prefix) + @"[0-9]{8}T[0-9]{9}Z-[0-9a-f]{32}\.log$";
+                foreach (string path in Directory.GetFiles(directory, prefix + "*.log")
+                    .Where(path => Regex.IsMatch(Path.GetFileName(path), pattern))
+                    .OrderByDescending(path => Path.GetFileName(path), StringComparer.Ordinal).Skip(8))
+                {
+                    try
+                    {
+                        AppLauncher.EnsureNoReparsePoints(path);
+                        File.Delete(path);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        internal void Write(string value)
+        {
+            try
+            {
+                AppLauncher.EnsureNoReparsePoints(tracePath);
+                string line = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture) + " " + value + Environment.NewLine;
+                if (line.Length > 2048 || new FileInfo(tracePath).Length + Encoding.UTF8.GetByteCount(line) > MaximumTraceBytes) return;
+                File.AppendAllText(tracePath, line, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        internal string PrepareSetupLog()
+        {
+            try
+            {
+                AppLauncher.EnsureNoReparsePoints(SetupPath);
+                using (var probe = new FileStream(SetupPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)) { }
+                return SetupPath;
+            }
+            catch
+            {
+                Write("setup.log.disabled");
+                return null;
+            }
+        }
+
+        // Invoke only after setup has exited. Keep its final diagnostic tail if a
+        // future large payload would otherwise produce an oversized native log.
+        internal void BoundSetupLog()
+        {
+            try
+            {
+                AppLauncher.EnsureNoReparsePoints(SetupPath);
+                if (!File.Exists(SetupPath) || new FileInfo(SetupPath).Length <= MaximumSetupBytes) return;
+                byte[] tail = new byte[MaximumSetupBytes];
+                int read = 0;
+                using (var input = new FileStream(SetupPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    input.Seek(-MaximumSetupBytes, SeekOrigin.End);
+                    while (read < tail.Length)
+                    {
+                        int count = input.Read(tail, read, tail.Length - read);
+                        if (count == 0) break;
+                        read += count;
+                    }
+                }
+                using (var output = new FileStream(SetupPath, FileMode.Create, FileAccess.Write, FileShare.Read))
+                    output.Write(tail, 0, read);
+                Write("setup.log.tail_retained");
+            }
+            catch { }
+        }
+    }
+
+    private static DiagnosticLog diagnostic;
+
+    private static void Trace(string stage)
+    {
+        if (diagnostic != null) diagnostic.Write(stage);
+    }
+
+    private static void TraceInstallation(string stage, Installation installation)
+    {
+        // Inspection reasons originate from fixed launcher strings, not OS
+        // exception messages or manifest-provided content.
+        Trace(stage + " kind=" + installation.Kind + " version=" +
+            (installation.Version == null ? "unknown" : installation.Version.ToString()) +
+            " reason=" + (installation.Reason ?? "").Replace('\r', ' ').Replace('\n', ' '));
+    }
+
+    private static int Completed(int code)
+    {
+        Trace("complete exit=" + code.ToString(CultureInfo.InvariantCulture));
+        return code;
+    }
+
+    private static void TraceFailure(Exception error, int code)
+    {
+        try
+        {
+            string value = "error exit=" + code.ToString(CultureInfo.InvariantCulture) +
+                " type=" + error.GetType().FullName +
+                " hresult=0x" + unchecked((uint)Marshal.GetHRForException(error)).ToString("X8", CultureInfo.InvariantCulture);
+            var native = error as System.ComponentModel.Win32Exception;
+            if (native != null) value += " win32=" + native.NativeErrorCode.ToString(CultureInfo.InvariantCulture);
+            Trace(value);
+        }
+        catch { }
     }
 
     private const int MaxManifestBytes = 16 * 1024 * 1024;
@@ -352,6 +501,8 @@ internal static class DownloadLauncher
     {
         try
         {
+            Trace("inspect.registration present=" + (registration != null && registration.Present) +
+                " readable=" + (registration != null && registration.Readable));
             AppLauncher.EnsureNoReparsePoints(root);
             if (registration == null || !registration.Readable)
                 return new Installation(InstallationKind.Unknown, null, "설치 등록 정보를 읽을 수 없습니다.");
@@ -367,6 +518,11 @@ internal static class DownloadLauncher
             Version marker = ReadMarker(root, "VERSION.txt");
             Version installing = ReadMarker(root, InstallingMarker);
             Manifest manifest = ReadManifest(root);
+            Trace("inspect.versions registered=" + (registered == null ? "missing" : registered.ToString()) +
+                " marker=" + (marker == null ? "missing" : marker.ToString()) +
+                " pending=" + (installing == null ? "missing" : installing.ToString()) +
+                " manifest=" + (manifest == null || manifest.Version == null ? "missing" : manifest.Version.ToString()));
+            if (manifest != null && manifest.Error != null) Trace("inspect.manifest.invalid reason=" + manifest.Error);
             Version known = Highest(registered, marker, installing, manifest == null ? null : manifest.Version);
             if (known == null || (manifest != null && manifest.ForeignProduct))
                 return new Installation(InstallationKind.Unknown, known, "기존 설치의 제품과 버전을 확인할 수 없습니다.");
@@ -386,9 +542,9 @@ internal static class DownloadLauncher
             return new Installation(InstallationKind.Complete, known, "");
         }
         catch (InvalidDataException ex) { return new Installation(InstallationKind.Unknown, null, ex.Message); }
-        catch (IOException) { return new Installation(InstallationKind.Unknown, null, "설치 파일을 안전하게 읽을 수 없습니다."); }
-        catch (UnauthorizedAccessException) { return new Installation(InstallationKind.Unknown, null, "설치 폴더에 접근할 수 없습니다."); }
-        catch (SecurityException) { return new Installation(InstallationKind.Unknown, null, "설치 폴더의 권한을 확인할 수 없습니다."); }
+        catch (IOException ex) { TraceFailure(ex, 3); return new Installation(InstallationKind.Unknown, null, "설치 파일을 안전하게 읽을 수 없습니다."); }
+        catch (UnauthorizedAccessException ex) { TraceFailure(ex, 3); return new Installation(InstallationKind.Unknown, null, "설치 폴더에 접근할 수 없습니다."); }
+        catch (SecurityException ex) { TraceFailure(ex, 3); return new Installation(InstallationKind.Unknown, null, "설치 폴더의 권한을 확인할 수 없습니다."); }
     }
 
     private static Registration ReadRegistration()
@@ -402,9 +558,9 @@ internal static class DownloadLauncher
                 return new Registration(true, true, key.GetValue("DisplayVersion", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string);
             }
         }
-        catch (IOException) { return new Registration(true, false, null); }
-        catch (UnauthorizedAccessException) { return new Registration(true, false, null); }
-        catch (SecurityException) { return new Registration(true, false, null); }
+        catch (IOException ex) { TraceFailure(ex, 3); return new Registration(true, false, null); }
+        catch (UnauthorizedAccessException ex) { TraceFailure(ex, 3); return new Registration(true, false, null); }
+        catch (SecurityException ex) { TraceFailure(ex, 3); return new Registration(true, false, null); }
     }
 
     internal static bool IsApplicationBusy(string dataDirectory, string mutexName)
@@ -450,20 +606,28 @@ internal static class DownloadLauncher
     // streams and exit status must reach the caller. GUI launches stay detached.
     internal static int WaitForApplication(Process process, WaitHandle ready, bool diagnostic)
     {
+        Trace("app.ready.wait");
         Stopwatch elapsed = Stopwatch.StartNew();
         while (!ready.WaitOne(100))
         {
             if (process.HasExited)
             {
                 process.WaitForExit();
+                Trace("app.exited_before_ready exit=" + process.ExitCode.ToString(CultureInfo.InvariantCulture));
                 if (diagnostic) return process.ExitCode;
                 throw new LauncherFailure(9, "설치된 앱의 시작을 확인하지 못했습니다. 실행 중인 작업을 확인한 뒤 다시 시도하세요.");
             }
             if (elapsed.Elapsed > TimeSpan.FromSeconds(30))
+            {
+                Trace("app.ready.timeout");
                 throw new LauncherFailure(9, "설치된 앱의 시작을 확인하지 못했습니다. 실행 중인 작업을 확인한 뒤 다시 시도하세요.");
+            }
         }
+        Trace("app.ready.received");
         if (!diagnostic) return 0;
+        Trace("app.diagnostic.wait");
         process.WaitForExit(); // Also drains asynchronous stdout/stderr callbacks.
+        Trace("app.diagnostic.exit=" + process.ExitCode.ToString(CultureInfo.InvariantCulture));
         return process.ExitCode;
     }
 
@@ -476,6 +640,7 @@ internal static class DownloadLauncher
             throw new LauncherFailure(9, "다운로드 EXE를 설치 폴더의 앱 실행 파일에 덮어쓰지 마세요.");
         try
         {
+            Trace("app.start.prepare");
             string readyName = AppLauncher.NewStartupEventName();
             bool diagnostic = args.Contains("--version") || args.Contains("--smoke-test");
             bool created;
@@ -486,6 +651,7 @@ internal static class DownloadLauncher
                 // This reservation is created while maintenance is owned. Native
                 // uninstall must now see an app handle when it acquires the guard.
                 maintenance.Dispose();
+                Trace("maintenance.released_for_app");
                 var start = new ProcessStartInfo(exe) {
                     Arguments = String.Join(" ", args.Select(Quote)), WorkingDirectory = root,
                     UseShellExecute = false, CreateNoWindow = diagnostic
@@ -499,12 +665,14 @@ internal static class DownloadLauncher
                             AppLauncher.WriteConsole(text, error);
                         });
                     if (!process.Start()) throw new InvalidOperationException();
+                    Trace("app.process.started pid=" + process.Id.ToString(CultureInfo.InvariantCulture));
                     if (diagnostic) { process.BeginOutputReadLine(); process.BeginErrorReadLine(); }
                     // The installed stub takes this same gate. Release it before
                     // waiting for startup, while a temporary app handle prevents
                     // another maintenance operation from overtaking this launch.
                     gate.ReleaseMutex();
                     gateAcquired = false;
+                    Trace("download.released_for_app");
                     return WaitForApplication(process, ready, diagnostic);
                 }
             }
@@ -512,6 +680,7 @@ internal static class DownloadLauncher
         catch (Exception ex)
         {
             if (ex is LauncherFailure) throw;
+            TraceFailure(ex, 9);
             throw new LauncherFailure(9, "설치된 앱을 시작할 수 없습니다. 다운로드 EXE로 --repair를 실행하세요.");
         }
     }
@@ -521,14 +690,18 @@ internal static class DownloadLauncher
         // Main rejects elevated tokens before this point. No administrator
         // process ever executes a payload extracted to a user-writable parent.
         string parent = Path.GetTempPath();
+        Trace("setup.temp.inspect");
         AppLauncher.EnsureNoReparsePoints(parent);
         string directory = Path.Combine(parent, ProductConfig.ProductId + "-setup-" + Guid.NewGuid().ToString("N"));
+        Trace("setup.temp.create");
         Directory.CreateDirectory(directory);
+        Trace("setup.temp.created");
         string setup = Path.Combine(directory, "Product-Setup.exe");
         try
         {
             AppLauncher.EnsureNoReparsePoints(directory);
             byte[] expected;
+            Trace("setup.resource.extract");
             using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("Product.Setup"))
             {
                 if (resource == null) throw new LauncherFailure(7, "다운로드 EXE에 내장 설치 파일이 없습니다. 공식 릴리스 파일을 다시 받으세요.");
@@ -538,16 +711,29 @@ internal static class DownloadLauncher
             }
             using (var locked = new FileStream(setup, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
+                Trace("setup.resource.verify");
                 using (SHA256 sha = SHA256.Create())
                     if (!expected.SequenceEqual(sha.ComputeHash(locked)))
                         throw new LauncherFailure(7, "내장 설치 파일 검증에 실패했습니다. 공식 릴리스 파일을 다시 받으세요.");
+                string setupArguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-";
+                string setupLog = DownloadLauncher.diagnostic == null ? null : DownloadLauncher.diagnostic.PrepareSetupLog();
+                if (setupLog != null)
+                {
+                    setupArguments += " " + Quote("/LOG=" + setupLog);
+                    Trace("setup.log.enabled");
+                }
+                Trace("setup.process.start");
                 using (Process process = Process.Start(new ProcessStartInfo(setup) {
-                    Arguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
+                    Arguments = setupArguments,
                     WorkingDirectory = directory, UseShellExecute = false
                 }))
                 {
                     if (process == null) throw new LauncherFailure(7, "설치 프로그램을 시작할 수 없습니다.");
+                    Trace("setup.process.started pid=" + process.Id.ToString(CultureInfo.InvariantCulture));
+                    Trace("setup.process.wait");
                     process.WaitForExit();
+                    Trace("setup.process.exit=" + process.ExitCode.ToString(CultureInfo.InvariantCulture));
+                    if (DownloadLauncher.diagnostic != null) DownloadLauncher.diagnostic.BoundSetupLog();
                     if (process.ExitCode != 0)
                         throw new LauncherFailure(7, "설치를 완료하지 못했습니다. 실행 중인 앱을 종료하고 다시 시도하세요. 설치 종료 코드: " + process.ExitCode);
                 }
@@ -556,6 +742,7 @@ internal static class DownloadLauncher
         }
         finally
         {
+            Trace("setup.temp.cleanup");
             try { File.Delete(setup); Directory.Delete(directory, false); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -564,6 +751,7 @@ internal static class DownloadLauncher
 
     private static int Uninstall(string root, string dataDirectory, bool silent, AppLauncher.MaintenanceGuard maintenance)
     {
+        Trace("uninstall.preflight");
         try { if (!UninstallReady(root, ReadRegistration())) return 0; }
         catch (InvalidDataException ex) { throw new LauncherFailure(3, ex.Message); }
         string uninstaller = Path.Combine(root, "unins000.exe");
@@ -571,13 +759,17 @@ internal static class DownloadLauncher
         AppLauncher.EnsureNoReparsePoints(uninstaller);
         foreach (string ignored in TreeFiles(root)) { }
         maintenance.Dispose(); // Inner uninstaller owns the same guard for its lifetime.
+        Trace("maintenance.released_for_uninstall");
+        Trace("uninstall.process.start");
         using (Process process = Process.Start(new ProcessStartInfo(uninstaller) {
             Arguments = silent ? "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" : "/NORESTART",
             WorkingDirectory = root, UseShellExecute = false
         }))
         {
             if (process == null) throw new LauncherFailure(7, "설치 제거 프로그램을 시작할 수 없습니다.");
+            Trace("uninstall.process.started pid=" + process.Id.ToString(CultureInfo.InvariantCulture));
             process.WaitForExit();
+            Trace("uninstall.process.exit=" + process.ExitCode.ToString(CultureInfo.InvariantCulture));
             if (process.ExitCode != 0) throw new LauncherFailure(7, "설치 제거를 완료하지 못했습니다. 종료 코드: " + process.ExitCode);
         }
         return 0;
@@ -617,6 +809,8 @@ internal static class DownloadLauncher
             if (String.IsNullOrWhiteSpace(local)) throw new LauncherFailure(3, "현재 사용자의 데이터 폴더를 확인할 수 없습니다.");
             string root = Path.Combine(local, "Programs", ProductConfig.InstallSubdir);
             string data = Path.Combine(local, ProductConfig.DataSubdir, "data");
+            diagnostic = DiagnosticLog.Create(data);
+            Trace("start version=" + BuildInfo.Version + " request=" + options.Request);
             Version bundled = ParseVersion(BuildInfo.Version);
             using (var gate = new Mutex(false, AppLauncher.DownloadMutexName()))
             {
@@ -624,32 +818,47 @@ internal static class DownloadLauncher
                 AppLauncher.MaintenanceGuard maintenance = null;
                 try
                 {
+                    Trace("download.wait");
                     try { acquired = gate.WaitOne(TimeSpan.FromMinutes(3)); }
                     catch (AbandonedMutexException) { acquired = true; }
                     if (!acquired) throw new LauncherFailure(6, "다른 설치 또는 제거 작업이 진행 중입니다. 완료된 뒤 다시 시도하세요.");
+                    Trace("download.acquired");
+                    Trace("maintenance.acquire");
                     maintenance = AppLauncher.AcquireMaintenance();
-                    if (options.Request == Request.Uninstall) return Uninstall(root, data, options.Silent, maintenance);
+                    Trace("maintenance.acquired");
+                    if (options.Request == Request.Uninstall) return Completed(Uninstall(root, data, options.Silent, maintenance));
+                    Trace("inspect.before");
                     Installation installed = InspectInstallation(root, ReadRegistration());
+                    TraceInstallation("inspect.after", installed);
                     ActionKind action = Decide(bundled, installed, options);
+                    Trace("policy.action=" + action);
                     if (action == ActionKind.BlockUnknown)
                         throw new LauncherFailure(3, "기존 설치의 버전 또는 파일을 안전하게 확인할 수 없어 파일을 변경하지 않았습니다. " + installed.Reason + "\r\n기존 설치를 확인하거나 공식 최신 버전을 사용하세요.\r\n" + ProductConfig.UpdateUrl);
                     if (action == ActionKind.BlockNewer)
                         throw new LauncherFailure(4, "설치된 버전 " + installed.Version + "을(를) 이 다운로드 EXE " + bundled + "로 복구하거나 낮출 수 없습니다. 기존 파일을 보존했습니다. " + installed.Version + " 이상 버전의 다운로드 EXE를 사용하세요.\r\n" + ProductConfig.UpdateUrl);
-                    if (action == ActionKind.Nothing) return 0;
-                    if (action == ActionKind.Launch) return LaunchInstalled(root, options.AppArguments, gate, ref acquired, maintenance);
+                    if (action == ActionKind.Nothing) return Completed(0);
+                    if (action == ActionKind.Launch) return Completed(LaunchInstalled(root, options.AppArguments, gate, ref acquired, maintenance));
+                    Trace("app.stopped.check");
                     RequireStopped(data);
+                    Trace("app.stopped.confirmed");
                     maintenance.Dispose(); // Setup takes this guard itself; never wait while owning it.
+                    Trace("maintenance.released_for_setup");
                     RunSetup();
+                    Trace("maintenance.reacquire_after_setup");
                     maintenance = AppLauncher.AcquireMaintenance();
+                    Trace("maintenance.reacquired_after_setup");
+                    Trace("inspect.after_setup.before");
                     Installation completed = InspectInstallation(root, ReadRegistration());
+                    TraceInstallation("inspect.after_setup.after", completed);
                     if (completed.Kind != InstallationKind.Complete || completed.Version == null || completed.Version < bundled)
                         throw new LauncherFailure(8, "설치 후 파일 검증을 통과하지 못해 앱을 열지 않았습니다. 다운로드 EXE로 --repair를 다시 실행하세요.");
-                    return options.NoLaunch ? 0 : LaunchInstalled(root, options.AppArguments, gate, ref acquired, maintenance);
+                    return Completed(options.NoLaunch ? 0 : LaunchInstalled(root, options.AppArguments, gate, ref acquired, maintenance));
                 }
                 finally
                 {
                     if (maintenance != null) maintenance.Dispose();
                     if (acquired) gate.ReleaseMutex();
+                    Trace("guards.released");
                 }
             }
         }
@@ -657,11 +866,19 @@ internal static class DownloadLauncher
         {
             LauncherFailure failure = ex as LauncherFailure;
             int code = failure != null ? failure.Code : ex is ArgumentException ? 2 : ex is AppLauncher.MaintenanceBusyException ? 6 : 1;
+            TraceFailure(ex, code);
             string message = failure != null || ex is ArgumentException || ex is AppLauncher.MaintenanceBusyException ? ex.Message :
                 "작업을 완료할 수 없습니다. 설치 경로와 파일 접근 권한을 확인하고 다시 시도하세요. 오류 코드: " + code;
+            Trace("error.console.before");
             AppLauncher.WriteConsole(message, true);
-            if (!silent) MessageBox.Show(message, ProductConfig.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return code;
+            Trace("error.console.after");
+            if (!silent)
+            {
+                Trace("error.dialog.show");
+                MessageBox.Show(message, ProductConfig.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Trace("error.dialog.closed");
+            }
+            return Completed(code);
         }
     }
 }

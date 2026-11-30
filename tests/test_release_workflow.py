@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK_SCRIPT = ROOT / "tools" / "check_release_ref.py"
@@ -153,18 +156,20 @@ def test_release_checkout_does_not_persist_publish_credentials() -> None:
 
 
 def test_workflows_pin_node24_actions_to_reviewed_commits() -> None:
-    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-    combined = ci + release
+    uses = Counter()
+    for filename in ("ci.yml", "release.yml"):
+        workflow = yaml.safe_load(
+            (ROOT / ".github" / "workflows" / filename).read_text(encoding="utf-8")
+        )
+        for job in workflow["jobs"].values():
+            uses.update(step["uses"] for step in job["steps"] if "uses" in step)
 
-    assert combined.count("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1") == 2
-    assert combined.count("actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97") == 2
-    assert combined.count("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a") == 4
-    assert combined.count("actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c") == 2
-    assert "@11d5960a326750d5838078e36cf38b85af677262" not in combined
-    assert "@a26af69be951a213d495a4c3e4e4022e16d87065" not in combined
-    assert "@ea165f8d65b6e75b540449e92b4886f43607fa02" not in combined
-    assert "@d3f86a106a0bac45b974a628896c90dbdf5c8093" not in combined
+    assert uses == {
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": 3,
+        "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97": 3,
+        "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a": 5,
+        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c": 2,
+    }
 
 
 def test_release_workflow_cannot_mask_native_gate_failures() -> None:
@@ -269,14 +274,75 @@ def test_publish_sidecar_pattern_executes_in_powershell() -> None:
 
 
 def test_local_web_release_uses_the_verified_main_build_only_on_explicit_request() -> None:
-    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    build, publish = ci.split("  publish-local-web:", maxsplit=1)
-    assert build.index("Packaged local web smoke test failed") < build.index(
-        "Upload local web release"
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    build = ci["jobs"]["windows-distribution"]["steps"]
+    publish = ci["jobs"]["publish-local-web"]
+    artifact = "verified-local-web-release"
+    (upload,) = [step for step in build if step.get("with", {}).get("name") == artifact]
+    (download,) = [
+        step for step in publish["steps"] if step.get("with", {}).get("name") == artifact
+    ]
+    (smoke,) = [
+        step for step in build if "Packaged local web smoke test failed" in step.get("run", "")
+    ]
+    (bundle,) = [step for step in build if "./tools/build-installer.ps1" in step.get("run", "")]
+    (lifecycle,) = [
+        step
+        for step in build
+        if "./tools/hosted_standard_user_validation.ps1" in step.get("run", "")
+    ]
+    assert build.index(smoke) < build.index(bundle) < build.index(lifecycle) < build.index(upload)
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert upload["with"]["path"] == "${{ runner.temp }}/local-web-release/*"
+    assert download["uses"].startswith("actions/download-artifact@")
+
+    requested = (
+        "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+        "startsWith(github.event.head_commit.message, '[web-release] ')"
     )
-    assert "github.event_name == 'push'" in publish
-    assert "github.ref == 'refs/heads/main'" in publish
-    assert "startsWith(github.event.head_commit.message, '[web-release] ')" in publish
-    assert "needs: windows-validate-and-package" in publish
-    assert "actions/checkout" not in publish
-    assert publish.index("sha256sum --check") < publish.index("gh release create")
+    assert upload["if"] == requested
+    assert (
+        publish["if"]
+        == "github.repository == 'sebia1993/aruba-2930f-config-backup' && " + requested
+    )
+    assert set(publish["needs"]) == {"windows-validate-and-package", "windows-distribution"}
+    assert ci["permissions"] == {"contents": "read"}
+    assert publish["permissions"] == {"contents": "write"}
+    assert all(
+        not step.get("uses", "").startswith("actions/checkout@") for step in publish["steps"]
+    )
+
+    (release,) = [step for step in publish["steps"] if "gh release create" in step.get("run", "")]
+    assert publish["steps"].index(download) < publish["steps"].index(release)
+    assert release["working-directory"] == download["with"]["path"]
+    before, command = release["run"].split("gh release create ", maxsplit=1)
+    for gate in (
+        "set -euo pipefail",
+        "[[ ${#entries[@]} == 6 && ${#zips[@]} == 1 ]]",
+        '"$filename" == "$zip"',
+        'echo "$checksum  $zip" | sha256sum --check --strict -',
+        "exe=Aruba2930F.exe",
+        'sha256sum --check --strict "$exe.sha256"',
+        'actual_exe_hash=$(sha256sum "$exe"',
+        'jq -e --arg sha "$GITHUB_SHA" --arg version "$version" --arg hash "$actual_exe_hash"',
+        "'.sourceCommit == $sha and .version == $version and .fixtureBuild == false and .sha256 == $hash' distribution-info.json",
+        """jq -e --arg hash "$actual_exe_hash" '.ok == true and .installer_sha256 == $hash' windows-distribution-evidence.json""",
+        'tag="web-v$version"',
+        '[[ "$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]',
+        "git/matching-refs/tags/$tag",
+        'if grep -Fxq "refs/tags/$tag" <<< "$existing"; then',
+    ):
+        assert gate in before
+    assert "exit 1" in before.split('if grep -Fxq "refs/tags/$tag"', 1)[1].split("fi", 1)[0]
+    assets, target = command.split(" --repo ", maxsplit=1)
+    assert shlex.split(assets) == [
+        "$tag",
+        "$exe",
+        "$exe.sha256",
+        "$zip",
+        "$sidecar",
+        "distribution-info.json",
+        "windows-distribution-evidence.json",
+    ]
+    assert target.startswith('"$REPO" --target "$GITHUB_SHA"')

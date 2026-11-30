@@ -51,7 +51,7 @@ AWQM의 서비스 관리·서비스 업데이트 구성은 이 제품으로 복�
 | 고정 AppId | `{A9E790CB-610A-4CE9-8DDA-9802E576BEB0}` |
 | 프로그램 | `%LOCALAPPDATA%\Programs\Aruba2930FLocalWeb` |
 | 설정·DB·이력 | `%LOCALAPPDATA%\Aruba2930FLocalWeb\data` |
-| 시작 오류 로그 | 데이터 폴더의 `logs` 하위 |
+| 실행·설치 진단 로그 | 데이터 폴더의 `logs` 하위 |
 | 브라우저 프로필 | `%LOCALAPPDATA%\Aruba2930FLocalWeb\browser-profile` |
 | 앱 mutex | `Local\Aruba2930FLocalWeb.App` |
 | 설치·실행 판단 mutex | `Local\Aruba2930FLocalWeb.Download.<사용자 SID>` |
@@ -225,6 +225,16 @@ v2.7에 따라 정확한 최종 후보의 필수 검증과 병합 정책을 충�
 최종 보고의 `ok`, `installer_sha256`, 단계별 결과, Windows 빌드·제품 종류,
 표준 사용자 여부를 보관한다. 실패한 검증도 결과 파일을 남기고 게시를 차단한다.
 Windows Server 2025 기반 CI는 실제 Windows 11 클라이언트 시험을 대신하지 않는다.
+
+런처는 데이터 폴더의 `logs`에 단계·설치 상태·검증된 버전·종료 코드와 예외
+종류/HResult를 남긴다. 명령줄 인수·장비 인증 정보·브라우저 실행 토큰은 기록하지
+않는다. 내장 설치 프로그램의 로그도 같은 폴더에 저장한다. 런처 로그 쓰기 실패는
+실행을 중단하지 않고, 설치 로그 경로 준비에 실패하면 해당 로그 옵션을 생략한다.
+런처 로그는 64 KiB, 완료된 설치 로그는 마지막 4 MiB로 제한하고 각각 최신 8개를
+보관한다. 설치 중 발생한 파일 I/O 실패는 기존 설치 실패 정책을 따른다.
+최종 EXE 시험은 실패한 프로세스 ID와 소유 오류 창, 설치 상태와 이 로그의 제한된
+진단을 receipt에 보존한다. 해당 시험 EXE의 단일 확인 오류 창을 닫아 수집한
+실제 오류 종료 코드는 실패로 처리하며 설치 성공으로 바꾸지 않는다.
 
 ### 사용자 Windows 11 PC에서 확인할 항목
 

@@ -37,6 +37,11 @@ $profileCleanupDeferred = $false
 $accountCleanupDeferred = $false
 $filesCleanupDeferred = $false
 $hostFailure = $null
+$hostDiagnostics = $null
+$hostDiagnosticFailure = $null
+$remainingFixtureProcesses = @()
+$processInspectionFailed = $false
+$commandArguments = $null
 $exitCode = $null
 $sid = $null
 $desktopLease = $null
@@ -315,6 +320,11 @@ public static class ArubaDistributionFixtureLogon {
         throw "No standard-user lifecycle evidence was produced (exit $exitCode)"
     }
     $result = Get-Content -LiteralPath $receipt -Raw -Encoding utf8 | ConvertFrom-Json
+    if ($exitCode -ne 0 -or !$result.ok -or !$result.passed) {
+        # Preserve the actual product failure before checking missing later
+        # phases; the full redacted cause and snapshot stay in the receipt.
+        throw "Standard-user lifecycle failed in phase $($result.phase), fixture exit $exitCode, failure type $($result.failure.type)."
+    }
     $required = @('first_install', 'repeat_launch', 'running_app_blocks_update_and_uninstall',
                   'start_menu_relaunch', 'uninstall_preserves_user_state', 'older_fixture_install',
                   'upgrade_preserves_user_state', 'same_version_partial_repair', 'newer_fixture_install',
@@ -342,6 +352,60 @@ public static class ArubaDistributionFixtureLogon {
 } catch {
     $hostFailure = $_.Exception.Message
 } finally {
+    # If the orchestrator itself timed out or failed before taking its snapshot,
+    # run a separate bounded, read-only capture under the SAME standard-user
+    # token/profile/desktop. This mode cannot qualify a lifecycle pass, launch an
+    # EXE, stop the server, or change program/data files.
+    if ($hostFailure -and $created -and $desktopLease -and $commandArguments) {
+        $haveDiagnostics = $false
+        if (Test-Path -LiteralPath $receipt -PathType Leaf) {
+            try {
+                $partial = Get-Content -LiteralPath $receipt -Raw -Encoding utf8 | ConvertFrom-Json
+                $haveDiagnostics = @($partial.diagnostics | Where-Object {
+                    $_.owned_processes.processes -and $_.installation
+                }).Count -gt 0
+            } catch { }
+        }
+        if (!$haveDiagnostics) {
+            try {
+                $diagnosticReceipt = Join-Path $resultDirectory 'host-diagnostics.json'
+                $diagnosticArguments = @($arguments)
+                $outputIndex = [array]::IndexOf($diagnosticArguments, '--output') + 1
+                if ($outputIndex -le 0) { throw 'Missing read-only diagnostic output argument' }
+                $diagnosticArguments[$outputIndex] = $diagnosticReceipt
+                $diagnosticArguments += '--diagnostics-only'
+                $diagnosticCommand = ($diagnosticArguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+                $diagnosticExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
+                    $python, $diagnosticCommand, $root, $desktopLease.DesktopName, 90000)
+                if (Test-Path -LiteralPath $diagnosticReceipt -PathType Leaf) {
+                    $hostDiagnostics = Get-Content -LiteralPath $diagnosticReceipt -Raw -Encoding utf8 |
+                        ConvertFrom-Json -AsHashtable
+                }
+                if ($diagnosticExit -ne 0 -or !$hostDiagnostics.diagnostic_capture_complete) {
+                    throw 'Read-only standard-user failure capture did not complete'
+                }
+            } catch { $hostDiagnosticFailure = $_.Exception.Message }
+        }
+    }
+    if ($created) {
+        try {
+            # Only this newly created account is inspected. No command lines,
+            # unrelated-user windows, credentials or browser URLs are collected.
+            $owned = @(Get-Process -IncludeUserName -ErrorAction Stop | Where-Object {
+                $_.UserName -ieq ($env:COMPUTERNAME + '\' + $name)
+            })
+            foreach ($process in $owned) {
+                $ownerAccount = [Security.Principal.NTAccount]::new($process.UserName)
+                $ownerSid = $ownerAccount.Translate([Security.Principal.SecurityIdentifier]).Value
+                if ($ownerSid -cne $sid) { throw 'Unexpected remaining-process owner SID' }
+                $remainingFixtureProcesses += @{
+                    pid=$process.Id; name=$process.ProcessName; session_id=$process.SessionId;
+                    handle_count=$process.HandleCount; working_set_bytes=$process.WorkingSet64;
+                    ownership='exact fixture account SID'
+                }
+            }
+        } catch { $processInspectionFailed = $true }
+    }
     if ($null -ne $desktopLease) {
         try {
             $desktopLease.Dispose()
@@ -361,7 +425,12 @@ public static class ArubaDistributionFixtureLogon {
     # Remove only the freshly created fixture account/profile. If a process is
     # still using the profile, leave it for disposable-runner teardown instead
     # of force-closing the product or recursively deleting an active profile.
-    if ($created) {
+    if ($created -and ($remainingFixtureProcesses.Count -gt 0 -or $processInspectionFailed)) {
+        # Preserve the account and its files while any owned process remains;
+        # runner teardown owns final cleanup, never force-kill product processes.
+        $accountCleanupDeferred = $true
+        $profileCleanupDeferred = $true
+    } elseif ($created) {
         Remove-LocalUser -Name $name -ErrorAction SilentlyContinue
         $accountCleanupDeferred = [bool](Get-LocalUser -Name $name -ErrorAction SilentlyContinue)
         $fixtureProfile = Get-CimInstance Win32_UserProfile -Filter "SID = '$sid'" -ErrorAction SilentlyContinue
@@ -374,7 +443,9 @@ public static class ArubaDistributionFixtureLogon {
             }
         }
     }
-    if (Test-Path -LiteralPath $root) {
+    if ((Test-Path -LiteralPath $root) -and ($remainingFixtureProcesses.Count -gt 0 -or $processInspectionFailed)) {
+        $filesCleanupDeferred = $true
+    } elseif (Test-Path -LiteralPath $root) {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         $filesCleanupDeferred = Test-Path -LiteralPath $root
     }
@@ -386,12 +457,17 @@ public static class ArubaDistributionFixtureLogon {
                             original_gui_dacls_restored=$desktopAclRestored;
                             profile_cleanup_deferred_until_runner_teardown=$profileCleanupDeferred;
                             account_cleanup_deferred=$accountCleanupDeferred;
-                            temporary_files_cleanup_deferred=$filesCleanupDeferred }
+                            temporary_files_cleanup_deferred=$filesCleanupDeferred;
+                            orchestrator_exit_code=$exitCode;
+                            remaining_fixture_processes=$remainingFixtureProcesses;
+                            remaining_process_inspection_failed=$processInspectionFailed }
+    if ($hostDiagnostics) { $final.host_diagnostics = $hostDiagnostics }
+    if ($hostDiagnosticFailure) { $final.host_diagnostic_failure = $hostDiagnosticFailure }
     if ($hostFailure) {
         $final.ok = $false
         $final.passed = $false
         $final.host_failure = $hostFailure
     }
-    $final | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $outputPath -Encoding utf8
+    $final | ConvertTo-Json -Depth 24 | Set-Content -LiteralPath $outputPath -Encoding utf8
 }
 if ($hostFailure) { throw $hostFailure }
