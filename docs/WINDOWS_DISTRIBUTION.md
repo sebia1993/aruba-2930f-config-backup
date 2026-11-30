@@ -351,6 +351,25 @@ Win32_ProcessStartTrace / Win32_ProcessStopTrace를 구독한다. msedge.exe 및
 참고: [Microsoft Win32_ProcessStartTrace](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/krnlprov/win32-processstarttrace),
 [Win32_ProcessStopTrace](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/krnlprov/win32-processstoptrace).
 
+CI639의 실제 증거에서는 시작 이벤트 53건, 종료 이벤트 0건이 보존됐다.
+양쪽 구독은 성공했지만 종료 이벤트 자체가 전달되지 않은 것인지, 신원이나 필드
+검증에서 제외된 것인지 알 수 없다. 시작/종료별 고정된 결과 종류의 집계만 추가한다.
+거부된 이벤트의 SID, PID, 원문 또는 다른 사용자의 식별 정보는 절대 보존하지 않는다.
+누락된 SID를 이전 PID와 추측으로 연결하지 않으며 기존의 정확한 SID 검증은 유지한다.
+이 집계는 진단 자료일 뿐 합격 조건이 아니다.
+
+독립 합성 페이지도 실패하고 같은 호스트의 권한 준비가 통과한 상태이므로, 호스트
+내에서 동일한 진단 수정만 반복하지 않는다. 별도의 폐기 가능한 Windows 11 VM에서
+실제 대화형 로그온을 완료한 새 비관리자 계정으로 동일 후보의 3개 EXE와 기존
+`installed_distribution_validation.py`를 실행하는 독립 비교 검증이 필요하다.
+이 경로는 현재 호스트의 보조 로그온이나 계정 간 GUI 권한 준비 없이 재현 여부를
+구분할 수 있다. 기존 앱/데이터/등록이 있는 프로필에서는 사용하지 않는다.
+검증기에 `--fixture-account`, 실제 계정명, 실제 세션 ID, `WinSta0\Default`,
+세 EXE와 제품 설정 및 receipt 경로를 지정한다. 모든 16단계와 정확한 SHA-256,
+비관리자 토큰, 프로필 및 데이터 보존 검사 결과를 확인한다. 이 별도 결과로
+기존 필수 CI 실패를 통과 처리하거나 릴리스 정책을 변경하지 않는다.
+이 환경이 확보되지 않으면 해당 비교는 미실행으로 명시한다.
+
 ### 사용자 Windows 11 PC에서 확인할 항목
 
 1. Python이 없는 표준 사용자 계정에서 EXE 더블클릭으로 설치·앱 열기.

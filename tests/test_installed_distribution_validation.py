@@ -355,16 +355,21 @@ $identity.GetBinaryForm($bytes, 0)
 $item = @{ ProcessName='msedge.exe'; SessionID=2; Sid=$bytes; ProcessID=12;
            ParentProcessID=9; TIME_CREATED=[datetime]::UtcNow.ToFileTimeUtc();
            ExitStatus=[uint32]3221225506; CommandLine='synthetic-private' }
-$start = Convert-FixtureEdgeTraceEvent $item $expected 2 'start'
-$stop = Convert-FixtureEdgeTraceEvent $item $expected 2 'stop'
-$wrong = Convert-FixtureEdgeTraceEvent $item 'S-1-5-21-1-2-3-1004' 2 'stop'
-$wrongSession = Convert-FixtureEdgeTraceEvent $item $expected 3 'stop'
+$startCounts = @{}
+$stopCounts = @{}
+$start = Convert-FixtureEdgeTraceEvent $item $expected 2 'start' $startCounts
+$stop = Convert-FixtureEdgeTraceEvent $item $expected 2 'stop' $stopCounts
+$wrong = Convert-FixtureEdgeTraceEvent $item 'S-1-5-21-1-2-3-1004' 2 'stop' $stopCounts
+$wrongSession = Convert-FixtureEdgeTraceEvent $item $expected 3 'stop' $stopCounts
 $item.Remove('ExitStatus')
-$missing = Convert-FixtureEdgeTraceEvent $item $expected 2 'stop'
+$missing = Convert-FixtureEdgeTraceEvent $item $expected 2 'stop' $stopCounts
 $item.Remove('Sid')
-$missingSid = Convert-FixtureEdgeTraceEvent $item $expected 2 'start'
+$missingSid = Convert-FixtureEdgeTraceEvent $item $expected 2 'start' $startCounts
+$item.Sid = [byte[]]@(1)
+$invalidSid = Convert-FixtureEdgeTraceEvent $item $expected 2 'start' $startCounts
 @{start=$start; stop=$stop; wrong=$wrong; wrongSession=$wrongSession;
-  missing=$missing; missingSid=$missingSid} | ConvertTo-Json -Depth 5 -Compress
+  missing=$missing; missingSid=$missingSid; invalidSid=$invalidSid;
+  startCounts=$startCounts; stopCounts=$stopCounts} | ConvertTo-Json -Depth 5 -Compress
 """.replace("__HOST__", str(host).replace("'", "''"))
     completed = fixture.subprocess.run(
         [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
@@ -379,5 +384,12 @@ $missingSid = Convert-FixtureEdgeTraceEvent $item $expected 2 'start'
     assert report["stop"]["exit_status"] == 3221225506
     assert report["stop"]["exit_status_hex"] == "0xC0000022"
     assert all(report[key] is None for key in ("wrong", "wrongSession", "missing", "missingSid"))
+    assert report["invalidSid"] is None
+    assert report["startCounts"] == {"accepted": 1, "missing_sid": 1, "invalid_sid": 1}
+    assert report["stopCounts"] == {
+        "accepted": 1,
+        "different_sid": 1,
+        "outside_scope": 1,
+        "missing_exit_status": 1,
+    }
     assert "synthetic-private" not in completed.stdout
-

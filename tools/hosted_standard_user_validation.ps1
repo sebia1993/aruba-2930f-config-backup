@@ -52,7 +52,8 @@ $childLaunches = @()
 $edgeTraceSubscriptions = @{}
 $edgeTrace = @{ scope='exact fixture SID and session; process image name only';
                 starts=@(); stops=@(); truncated=$false; registration_errors=@();
-                collection_errors=@(); observed_only=$true }
+                collection_errors=@(); observed_only=$true;
+                 event_counts=@{ start=@{}; stop=@{} } }
 $expectedHashes = @{
     installer = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
     previous = (Get-FileHash -LiteralPath $previousPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -61,26 +62,50 @@ $expectedHashes = @{
 
 # Diagnostic only: retain exact fixture identity and fixed numeric fields.
 function Convert-FixtureEdgeTraceEvent {
-    param($Item, [string]$ExpectedSid, [uint32]$SessionId, [string]$Kind)
-    if ($Kind -cnotin @('start','stop') -or $null -eq $Item -or
-        $Item.ProcessName -ine 'msedge.exe' -or $null -eq $Item.SessionID -or
-        $Item.SessionID -ne $SessionId -or !$Item.Sid -or
-        $null -eq $Item.ProcessID -or $null -eq $Item.ParentProcessID -or
-        $null -eq $Item.TIME_CREATED) { return }
+    param($Item, [string]$ExpectedSid, [uint32]$SessionId, [string]$Kind, [hashtable]$Counts)
+    # Only fixed aggregate outcomes are retained for rejected events. Never
+    # serialize a rejected event, its SID, its PID, or its payload.
+    $outcome = 'invalid_fields'
     try {
+        if ($Kind -cnotin @('start','stop') -or $null -eq $Item -or
+            $Item.ProcessName -ine 'msedge.exe' -or $null -eq $Item.SessionID -or
+            $Item.SessionID -ne $SessionId) {
+            $outcome = 'outside_scope'
+            return
+        }
+        if ($null -eq $Item.Sid -or @($Item.Sid).Count -eq 0) {
+            $outcome = 'missing_sid'
+            return
+        }
+        $outcome = 'invalid_sid'
         $eventSid = [Security.Principal.SecurityIdentifier]::new([byte[]]$Item.Sid, 0).Value
-        if ($eventSid -cne $ExpectedSid) { return }
+        if ($eventSid -cne $ExpectedSid) {
+            $outcome = 'different_sid'
+            return
+        }
+        $outcome = 'invalid_fields'
+        if ($null -eq $Item.ProcessID -or $null -eq $Item.ParentProcessID -or
+            $null -eq $Item.TIME_CREATED) { return }
         $record = @{ kind=$Kind; pid=[uint32]$Item.ProcessID;
                      parent_pid=[uint32]$Item.ParentProcessID;
                      utc=[datetime]::FromFileTimeUtc([long]$Item.TIME_CREATED).ToString('o') }
         if ($Kind -ceq 'stop') {
-            if ($null -eq $Item.ExitStatus) { return }
+            if ($null -eq $Item.ExitStatus) {
+                $outcome = 'missing_exit_status'
+                return
+            }
             $status = [uint32]$Item.ExitStatus
             $record.exit_status = $status
             $record.exit_status_hex = ('0x{0:X8}' -f $status)
         }
+        $outcome = 'accepted'
         return $record
     } catch { return }
+    finally {
+        if ($null -ne $Counts) {
+            $Counts[$outcome] = 1 + [int]$Counts[$outcome]
+        }
+    }
 }
 
 # Passing a NULL environment block is intentional. Windows derives the child
@@ -827,7 +852,7 @@ public static class ArubaDistributionFixtureLogon {
                 $field = if ($kind -eq 'start') { 'starts' } else { 'stops' }
                 foreach ($entry in @(Get-Event -SourceIdentifier $source -ErrorAction SilentlyContinue)) {
                     try {
-                        $record = Convert-FixtureEdgeTraceEvent $entry.SourceEventArgs.NewEvent $sid $namespaceLease.SessionId $kind
+                        $record = Convert-FixtureEdgeTraceEvent $entry.SourceEventArgs.NewEvent $sid $namespaceLease.SessionId $kind $edgeTrace.event_counts[$kind]
                         if ($null -ne $record) {
                             if ($edgeTrace[$field].Count -lt 256) {
                                 $edgeTrace[$field] += $record
