@@ -154,16 +154,16 @@ jobs:
           python tests/browser_ping_analysis.py
           if ($LASTEXITCODE -ne 0) { throw 'Ping history browser workflow failed.' }
 
-      - name: Build and verify local web ZIP
+      - name: Build and verify local web payload ZIP
         working-directory: local-web
         shell: pwsh
         run: |
-          $output = Join-Path $env:RUNNER_TEMP 'local-web-release'
+          $output = Join-Path $env:RUNNER_TEMP 'local-web-source'
           python tools/build_release.py --output $output
           if ($LASTEXITCODE -ne 0) { throw 'Local web package build failed.' }
 
           $packages = @(Get-ChildItem -LiteralPath $output -Filter 'Aruba2930F_Local_Web_v*_Windows_x64.zip' -File)
-          if ($packages.Count -ne 1) { throw 'Expected one local web release ZIP.' }
+          if ($packages.Count -ne 1) { throw 'Expected one local web source payload ZIP.' }
           $zip = $packages[0]
           $checksumFile = [IO.Path]::ChangeExtension($zip.FullName, '.sha256')
           $expected = ((Get-Content -LiteralPath $checksumFile -Raw).Trim() -split '\s+', 2)
@@ -196,11 +196,13 @@ jobs:
           $process = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR="{0}"' -f $compilerRoot) -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw 'Inno Setup build tool installation failed.' }
 
-      - name: Build public EXE and version transition fixtures
+      - name: Build public EXE, SBOM and version transition fixtures
         shell: pwsh
         run: |
+          $source = Join-Path $env:RUNNER_TEMP 'local-web-source'
           $release = Join-Path $env:RUNNER_TEMP 'local-web-release'
-          $zip = @(Get-ChildItem -LiteralPath $release -Filter '*.zip' -File)
+          New-Item -ItemType Directory -Path $release -Force | Out-Null
+          $zip = @(Get-ChildItem -LiteralPath $source -Filter '*.zip' -File)
           if ($zip.Count -ne 1) { throw 'Expected exactly one verified source ZIP.' }
           $current = Join-Path $env:RUNNER_TEMP 'unified-current'
           $compiler = Join-Path $env:RUNNER_TEMP 'inno-6.7.4/ISCC.exe'
@@ -213,6 +215,32 @@ jobs:
           ./tools/build-installer.ps1 -PortableZip $zip[0].FullName -OutputDirectory (Join-Path $env:RUNNER_TEMP 'unified-previous') -FixtureVersion $previousVersion -Compiler $compiler
           ./tools/build-installer.ps1 -PortableZip $zip[0].FullName -OutputDirectory (Join-Path $env:RUNNER_TEMP 'unified-newer') -FixtureVersion $nextVersion -Compiler $compiler
           Copy-Item -Path (Join-Path $current '*') -Destination $release
+
+          $sbomVenv = Join-Path $env:RUNNER_TEMP 'sbom-venv'
+          python -m venv $sbomVenv
+          if ($LASTEXITCODE -ne 0) { throw 'SBOM tool venv creation failed.' }
+          $sbomPython = Join-Path $sbomVenv 'Scripts/python.exe'
+          & $sbomPython -m pip install --no-input `
+            'lxml @ https://github.com/lxml/lxml/releases/download/lxml-6.2.1/lxml-6.2.1-cp314-cp314-win_amd64.whl#sha256=4507e3c6e0586c7d26aae76afe0c397a438f428ec8b9924ed60b2a482b6c24c7' `
+            'cyclonedx-bom==7.3.1'
+          if ($LASTEXITCODE -ne 0) { throw 'SBOM tool installation failed.' }
+          $sbomPyproject = Join-Path $env:RUNNER_TEMP 'local-web-pyproject.toml'
+          @"
+          [project]
+          name = "Aruba2930FLocalWeb"
+          version = "$($metadata.version)"
+          "@ | Set-Content -LiteralPath $sbomPyproject -Encoding utf8
+          $sbomPath = Join-Path $release "Aruba2930F_v$($metadata.version)_sbom.cdx.json"
+          & $sbomPython -m cyclonedx_py requirements local-web/requirements-runtime.txt `
+            --pyproject $sbomPyproject `
+            --mc-type application `
+            --output-reproducible `
+            --sv 1.6 `
+            --of JSON `
+            -o $sbomPath
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $sbomPath -PathType Leaf)) {
+            throw 'Local web CycloneDX SBOM generation failed.'
+          }
 
       - name: Validate final EXE using a disposable standard user
         shell: pwsh
@@ -242,7 +270,7 @@ jobs:
           retention-days: 1
 
   publish-local-web:
-    name: Publish verified Windows single EXE and compatibility ZIP
+    name: Publish verified Windows single EXE, SHA-256 and SBOM
     if: >-
       github.repository == 'sebia1993/aruba-2930f-config-backup' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
@@ -267,23 +295,20 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           entries=(*)
-          zips=(Aruba2930F_Local_Web_v*_Windows_x64.zip)
-          [[ ${#entries[@]} == 6 && ${#zips[@]} == 1 ]]
-          zip=${zips[0]}
-          [[ "$zip" =~ ^Aruba2930F_Local_Web_v([0-9]+\.[0-9]+\.[0-9]+)_Windows_x64\.zip$ ]]
+          sboms=(Aruba2930F_v*_sbom.cdx.json)
+          [[ ${#entries[@]} == 5 && ${#sboms[@]} == 1 ]]
+          sbom=${sboms[0]}
+          [[ "$sbom" =~ ^Aruba2930F_v([0-9]+\.[0-9]+\.[0-9]+)_sbom\.cdx\.json$ ]]
           version=${BASH_REMATCH[1]}
-          sidecar=${zip%.zip}.sha256
-          read -r checksum filename < "$sidecar"
-          filename=${filename%$'\r'}
-          [[ "$checksum" =~ ^[a-fA-F0-9]{64}$ && "$filename" == "$zip" ]]
-          echo "$checksum  $zip" | sha256sum --check --strict -
           exe=Aruba2930F.exe
-          [[ -f "$exe" && -f "$exe.sha256" && -f distribution-info.json && -f windows-distribution-evidence.json ]]
+          [[ -f "$exe" && -f "$exe.sha256" && -f "$sbom" && -f distribution-info.json && -f windows-distribution-evidence.json ]]
           sha256sum --check --strict "$exe.sha256"
           actual_exe_hash=$(sha256sum "$exe" | cut -d ' ' -f 1)
           jq -e --arg sha "$GITHUB_SHA" --arg version "$version" --arg hash "$actual_exe_hash" \
             '.sourceCommit == $sha and .version == $version and .fixtureBuild == false and .sha256 == $hash' distribution-info.json
           jq -e --arg hash "$actual_exe_hash" '.ok == true and .installer_sha256 == $hash' windows-distribution-evidence.json
+          jq -e --arg version "$version" \
+            '.bomFormat == "CycloneDX" and .specVersion == "1.6" and .metadata.component.name == "Aruba2930FLocalWeb" and .metadata.component.version == $version and ([.components[].name | ascii_downcase] | index("netmiko") != null and index("paramiko") != null and index("openpyxl") != null)' "$sbom"
           tag="web-v$version"
           [[ "$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]
           existing=$(gh api "repos/$REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
@@ -293,10 +318,10 @@ jobs:
           fi
           subject=$(gh api "repos/$REPO/commits/$GITHUB_SHA" --jq '.commit.message | split("\n")[0]')
           summary=${subject#*] }
-          gh release create "$tag" "$exe" "$exe.sha256" "$zip" "$sidecar" distribution-info.json windows-distribution-evidence.json --repo "$REPO" --target "$GITHUB_SHA" \
+          gh release create "$tag" "$exe" "$exe.sha256" "$sbom" --repo "$REPO" --target "$GITHUB_SHA" \
             --title "Aruba 2930F 로컬 웹 v$version" \
             --notes "$summary
 
-          Windows 11 x64에서는 Aruba2930F.exe 하나를 내려받아 실행하세요. 처음에는 현재 사용자 계정에 설치하고 실행하며, 같은 버전이나 더 높은 버전이 설치되어 있으면 바로 실행합니다. 기존 데이터는 유지됩니다. ZIP은 기존 포터블 사용자용 호환 배포입니다. SHA-256과 자동 설치 검증 기록을 함께 제공합니다.
+          Windows 11 x64에서는 Aruba2930F.exe 하나를 내려받아 실행하세요. 처음에는 현재 사용자 계정에 설치하고 실행하며, 같은 버전이나 더 높은 버전이 설치되어 있으면 바로 실행합니다. 기존 설정·DB·이력은 유지됩니다. 무결성 검증용 SHA-256과 의존성 검토용 CycloneDX SBOM을 함께 제공합니다.
 
           자동 검증은 Windows Server 2025의 일회용 표준 사용자 계정에서 수행했습니다. 실제 Windows 11 PC의 보안 정책·창 전경 복원·기존 운영 데이터 및 사내 장비 검증은 사용자 확인 항목입니다. 이전/다음 버전 시험 EXE는 현재 소스의 버전 전환 fixture이며 과거 릴리스 전체 검증을 뜻하지 않습니다."

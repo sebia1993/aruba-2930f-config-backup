@@ -91,7 +91,34 @@ def browser_title_class(title, expected):
         return "exact"
     if title == expected + " - Microsoft Edge":
         return "branded"
-    return "product_prefix" if title.startswith(expected) else "other"
+    if title.startswith(expected):
+        return "product_prefix"
+    if title.startswith("Aruba 2930F 로컬 접속"):
+        return "unauthenticated_page"
+    lowered = title.casefold()
+    if lowered in {
+        "untitled",
+        "about:blank",
+        "new tab",
+        "새 탭",
+        "제목 없음",
+    } or lowered.startswith(
+        ("untitled - ", "about:blank - ", "new tab - ", "새 탭 - ", "제목 없음 - ")
+    ):
+        return "untitled"
+    if lowered.startswith(("127.0.0.1", "http://127.0.0.1", "localhost", "http://localhost")):
+        return "localhost_url"
+    if any(
+        marker in lowered
+        for marker in ("aw, snap", "페이지에 문제가", "out of memory", "status_", "error", "crash")
+    ):
+        return "edge_error"
+    if any(
+        lowered.startswith(prefix)
+        for prefix in ("microsoft edge", "welcome", "sign in", "personalize", "시작")
+    ):
+        return "edge_welcome"
+    return "other"
 
 
 def edge_argument_evidence(arguments, executable, expected_executable, profile, app_url):
@@ -1617,6 +1644,13 @@ class Trial:
                 sample["edge_processes"] = edges
                 sample["processes_truncated"] = processes["truncated"]
                 sample["windows"] = self.win.owned_windows(edges)
+                reports = self.browser_profile / "Crashpad" / "reports"
+                sample["crashpad_reports_count"] = (
+                    sum(1 for entry in reports.iterdir() if entry.suffix.casefold() == ".dmp")
+                    if reports.is_dir()
+                    else 0
+                )
+                sample["profile_default_dir_exists"] = (self.browser_profile / "Default").is_dir()
             except Exception as error:
                 sample["window_inspection_error"] = diagnostic_error(error)
         return sample

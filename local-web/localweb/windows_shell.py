@@ -625,6 +625,8 @@ _LIFECYCLE_EVENTS = frozenset(
         "serving",
         "authenticated_document",
         "static_response",
+        "static_body_sent",
+        "static_body_error",
         "bootstrap_response",
         "presence_attached",
         "presence_detached",

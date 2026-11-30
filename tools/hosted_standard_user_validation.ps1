@@ -48,6 +48,12 @@ $desktopLease = $null
 $desktopAclRestored = $false
 $namespaceLease = $null
 $namespaceAclRestored = $false
+$appContainerNamespaceLease = $null
+$appContainerNamespaceAclRestored = $false
+$edgeTraceSource = 'Aruba2930FEdgeStop-' + [guid]::NewGuid().ToString('N')
+$edgeTraceRegistered = $false
+$edgeTraceError = $null
+$edgeProcessStops = @()
 $childLaunches = @()
 $expectedHashes = @{
     installer = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -256,6 +262,7 @@ public static class ArubaDistributionFixtureLogon {
         public bool SessionMatches { get; internal set; }
         public string LogonSid { get; internal set; }
         public bool NamespaceLogonAccessGranted { get; internal set; }
+        public bool AppContainerNamespaceLogonAccessGranted { get; internal set; }
         public bool GuiLogonAccessGranted { get; internal set; }
         public uint ResumePreviousCount { get; internal set; }
         public bool Resumed { get; internal set; }
@@ -326,12 +333,14 @@ public static class ArubaDistributionFixtureLogon {
         return session;
     }
 
-    private static IntPtr OpenSessionNamespace(uint session) {
+    private static IntPtr OpenSessionNamespace(uint session, string relativeDirectory) {
         if (session == 0 || session == UInt32.MaxValue)
             throw new InvalidOperationException("Invalid fixture namespace session");
-        // The path is derived only from the verified current session. There is
-        // no caller-supplied path, Global fallback, or directory creation route.
-        string name = "\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture) + "\\BaseNamedObjects";
+        if (relativeDirectory != "BaseNamedObjects" && relativeDirectory != "AppContainerNamedObjects")
+            throw new ArgumentException("Unsupported session namespace directory");
+        // The path is derived only from the verified current session and a fixed
+        // allowlist. There is no caller-supplied path, Global fallback, or creation route.
+        string name = "\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture) + "\\" + relativeDirectory;
         IntPtr text = Marshal.StringToHGlobalUni(name), unicode = IntPtr.Zero;
         try {
             var value = new UnicodeString();
@@ -420,11 +429,11 @@ public static class ArubaDistributionFixtureLogon {
         // Same-token native 0x7/0xF probes and the Win32 cycle must both pass.
         public const int AccessMask = 0x0000000F;
 
-        internal NamespaceLease(string sid) {
+        internal NamespaceLease(string sid, string relativeDirectory) {
             fixtureSid = new SecurityIdentifier(sid);
             SessionId = CurrentInteractiveSession();
-            DirectoryName = "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture) + "\\BaseNamedObjects";
-            directory = OpenSessionNamespace(SessionId);
+            DirectoryName = "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture) + "\\" + relativeDirectory;
+            directory = OpenSessionNamespace(SessionId, relativeDirectory);
             try {
                 original = ReadNamespaceDacl(directory);
                 NativeDaclBytes(original); // Refuse a missing or unrestricted NULL DACL.
@@ -474,7 +483,11 @@ public static class ArubaDistributionFixtureLogon {
     }
 
     public static NamespaceLease OpenNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid);
+        return new NamespaceLease(fixtureSid, "BaseNamedObjects");
+    }
+
+    public static NamespaceLease OpenAppContainerNamespaceLease(string fixtureSid) {
+        return new NamespaceLease(fixtureSid, "AppContainerNamedObjects");
     }
 
     public sealed class DesktopLease : IDisposable {
@@ -587,10 +600,11 @@ public static class ArubaDistributionFixtureLogon {
 
     public static uint Run(string user, string domain, SecureString password,
                            string executable, string arguments, string directory,
-                           DesktopLease gui, NamespaceLease space, string fixtureSid,
-                           ChildLaunchEvidence evidence, uint timeout) {
-        if (gui == null || space == null || evidence == null ||
-            CurrentInteractiveSession() != space.SessionId)
+                           DesktopLease gui, NamespaceLease space, NamespaceLease appContainerSpace,
+                           string fixtureSid, ChildLaunchEvidence evidence, uint timeout) {
+        if (gui == null || space == null || appContainerSpace == null || evidence == null ||
+            CurrentInteractiveSession() != space.SessionId ||
+            appContainerSpace.SessionId != space.SessionId)
             throw new InvalidOperationException("Active fixture object leases are required before logon");
         var startup = new StartupInfo();
         startup.cb = (uint)Marshal.SizeOf(typeof(StartupInfo));
@@ -614,6 +628,8 @@ public static class ArubaDistributionFixtureLogon {
             SecurityIdentifier logonSid = ChildLogonSid(info, fixtureSid, space.SessionId, evidence);
             space.AddLogonSid(logonSid);
             evidence.NamespaceLogonAccessGranted = true;
+            appContainerSpace.AddLogonSid(logonSid);
+            evidence.AppContainerNamespaceLogonAccessGranted = true;
             // Microsoft recommends the actual client logon SID on interactive
             // GUI objects; Chromium copies these DACLs into sandbox GUI objects.
             gui.AddLogonSid(logonSid);
@@ -683,6 +699,15 @@ public static class ArubaDistributionFixtureLogon {
     # this disposable SID, preserving the product objects' own security checks.
     $namespaceLease = [ArubaDistributionFixtureLogon]::OpenNamespaceLease($sid)
     $namespaceLease.Apply()
+    $appContainerNamespaceLease = [ArubaDistributionFixtureLogon]::OpenAppContainerNamespaceLease($sid)
+    $appContainerNamespaceLease.Apply()
+    try {
+        Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName = 'msedge.exe'" `
+            -SourceIdentifier $edgeTraceSource -ErrorAction Stop | Out-Null
+        $edgeTraceRegistered = $true
+    } catch {
+        $edgeTraceError = $_.Exception.GetType().Name
+    }
     $arguments = @($fixtureTrial, '--installer', $fixtureInstaller, '--previous', $fixturePrevious,
                    '--newer', $fixtureNewer, '--output', $receipt, '--product', $fixtureProduct,
                    '--expected-user', $name, '--expected-desktop', $desktopLease.DesktopName,
@@ -697,7 +722,7 @@ public static class ArubaDistributionFixtureLogon {
     $mainLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lifecycle')
     $childLaunches += $mainLaunch
     $exitCode = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
-        $python, $commandArguments, $root, $desktopLease, $namespaceLease, $sid,
+        $python, $commandArguments, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease, $sid,
         $mainLaunch, [uint32]($TimeoutSeconds * 1000))
     if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) {
         throw "No standard-user lifecycle evidence was produced (exit $exitCode)"
@@ -709,7 +734,8 @@ public static class ArubaDistributionFixtureLogon {
         throw "Standard-user lifecycle failed in phase $($result.phase), fixture exit $exitCode, failure type $($result.failure.type)."
     }
     if (!$mainLaunch.StartedSuspended -or !$mainLaunch.TokenUserMatches -or !$mainLaunch.StandardToken -or
-        !$mainLaunch.SessionMatches -or !$mainLaunch.NamespaceLogonAccessGranted -or !$mainLaunch.GuiLogonAccessGranted -or
+        !$mainLaunch.SessionMatches -or !$mainLaunch.NamespaceLogonAccessGranted -or
+        !$mainLaunch.AppContainerNamespaceLogonAccessGranted -or !$mainLaunch.GuiLogonAccessGranted -or
         !$mainLaunch.Resumed -or $mainLaunch.ResumePreviousCount -ne 1 -or !$mainLaunch.Exited) {
         throw 'Actual child logon-session authorization was not confirmed.'
     }
@@ -774,7 +800,7 @@ public static class ArubaDistributionFixtureLogon {
     # run a separate bounded, read-only capture under the SAME standard-user
     # token/profile/desktop. This mode cannot qualify a lifecycle pass, launch an
     # EXE, stop the server, or change program/data files.
-    if ($hostFailure -and $created -and $desktopLease -and $namespaceLease -and $commandArguments) {
+    if ($hostFailure -and $created -and $desktopLease -and $namespaceLease -and $appContainerNamespaceLease -and $commandArguments) {
         $haveDiagnostics = $false
         if (Test-Path -LiteralPath $receipt -PathType Leaf) {
             try {
@@ -798,7 +824,7 @@ public static class ArubaDistributionFixtureLogon {
                 $diagnosticLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('failure_diagnostics')
                 $childLaunches += $diagnosticLaunch
                 $diagnosticExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
-                    $python, $diagnosticCommand, $root, $desktopLease, $namespaceLease, $sid,
+                    $python, $diagnosticCommand, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease, $sid,
                     $diagnosticLaunch, 90000)
                 if (Test-Path -LiteralPath $diagnosticReceipt -PathType Leaf) {
                     $hostDiagnostics = Get-Content -LiteralPath $diagnosticReceipt -Raw -Encoding utf8 |
@@ -808,6 +834,29 @@ public static class ArubaDistributionFixtureLogon {
                     throw 'Read-only standard-user failure capture did not complete'
                 }
             } catch { $hostDiagnosticFailure = $_.Exception.Message }
+        }
+    }
+    if ($edgeTraceRegistered) {
+        try {
+            $captured = @(Get-Event -SourceIdentifier $edgeTraceSource -ErrorAction SilentlyContinue | Select-Object -First 64)
+            foreach ($evt in $captured) {
+                $trace = $evt.SourceEventArgs.NewEvent
+                if ($null -ne $trace) {
+                    $code = [uint32]$trace.ExitStatus
+                    $edgeProcessStops += @{
+                        pid = [uint32]$trace.ProcessID
+                        parent_pid = [uint32]$trace.ParentProcessID
+                        session_id = [uint32]$trace.SessionID
+                        exit_status = $code
+                        exit_status_hex = ('0x{0:X8}' -f $code)
+                    }
+                }
+            }
+        } catch {
+            if (!$edgeTraceError) { $edgeTraceError = $_.Exception.GetType().Name }
+        } finally {
+            Unregister-Event -SourceIdentifier $edgeTraceSource -Force -ErrorAction SilentlyContinue
+            Remove-Event -SourceIdentifier $edgeTraceSource -ErrorAction SilentlyContinue
         }
     }
     if ($created) {
@@ -828,6 +877,15 @@ public static class ArubaDistributionFixtureLogon {
                 }
             }
         } catch { $processInspectionFailed = $true }
+    }
+    if ($null -ne $appContainerNamespaceLease) {
+        try {
+            $appContainerNamespaceLease.Dispose()
+            $appContainerNamespaceAclRestored = $appContainerNamespaceLease.Restored
+            if (!$appContainerNamespaceAclRestored) { throw 'Original AppContainer session namespace DACL restoration was not verified.' }
+        } catch {
+            $hostFailure = (($hostFailure, $_.Exception.Message) | Where-Object { $_ }) -join '; '
+        }
     }
     if ($null -ne $namespaceLease) {
         try {
@@ -895,6 +953,13 @@ public static class ArubaDistributionFixtureLogon {
                             scoped_namespace_access_granted=($null -ne $namespaceLease -and $namespaceLease.Granted);
                             namespace_logon_sids=@(if ($namespaceLease) { $namespaceLease.GrantedLogonSids });
                             original_namespace_dacl_restored=$namespaceAclRestored;
+                            appcontainer_namespace_directory=$(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.DirectoryName } else { $null });
+                            appcontainer_namespace_access_granted=($null -ne $appContainerNamespaceLease -and $appContainerNamespaceLease.Granted);
+                            appcontainer_namespace_logon_sids=@(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.GrantedLogonSids });
+                            original_appcontainer_namespace_dacl_restored=$appContainerNamespaceAclRestored;
+                            edge_process_stop_trace_registered=$edgeTraceRegistered;
+                            edge_process_stop_trace_error=$edgeTraceError;
+                            edge_process_stops=$edgeProcessStops;
                             profile_cleanup_deferred_until_runner_teardown=$profileCleanupDeferred;
                             account_cleanup_deferred=$accountCleanupDeferred;
                             temporary_files_cleanup_deferred=$filesCleanupDeferred;

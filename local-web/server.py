@@ -274,7 +274,16 @@ class Handler(BaseHTTPRequestHandler):
         }.get(path.suffix, mimetypes.guess_type(path.name)[0] or "application/octet-stream")
         with path.open("rb") as stream:
             self._headers(200, typ, os.fstat(stream.fileno()).st_size, **extra)
-            shutil.copyfileobj(stream, self.wfile)
+            lifecycle = getattr(self.server, "lifecycle", None)
+            document_route = {"index.html": "index", "matrix.html": "matrix"}.get(path.name)
+            try:
+                shutil.copyfileobj(stream, self.wfile)
+            except OSError:
+                if lifecycle is not None and document_route is not None:
+                    lifecycle("static_body_error", route=document_route)
+                raise
+            if lifecycle is not None and document_route is not None:
+                lifecycle("static_body_sent", route=document_route)
 
     def do_GET(self):
         if not self._trusted_host():

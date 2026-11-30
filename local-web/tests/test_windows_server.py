@@ -269,6 +269,7 @@ class InstalledServerTests(unittest.TestCase):
             worker.join(5)
             rows = [(c.args[1], c.kwargs) for c in log.call_args_list]
             self.assertIn(("authenticated_document", {"route": "index"}), rows)
+            self.assertIn(("static_body_sent", {"route": "index"}), rows)
             self.assertIn(("bootstrap_response", {"route": "bootstrap", "status": 200}), rows)
             self.assertIn(("static_response", {"route": "presence_script", "status": 200}), rows)
             rendered = repr(rows)

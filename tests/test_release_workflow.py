@@ -319,15 +319,14 @@ def test_local_web_release_uses_the_verified_main_build_only_on_explicit_request
     before, command = release["run"].split("gh release create ", maxsplit=1)
     for gate in (
         "set -euo pipefail",
-        "[[ ${#entries[@]} == 6 && ${#zips[@]} == 1 ]]",
-        '"$filename" == "$zip"',
-        'echo "$checksum  $zip" | sha256sum --check --strict -',
+        "[[ ${#entries[@]} == 5 && ${#sboms[@]} == 1 ]]",
         "exe=Aruba2930F.exe",
         'sha256sum --check --strict "$exe.sha256"',
         'actual_exe_hash=$(sha256sum "$exe"',
         'jq -e --arg sha "$GITHUB_SHA" --arg version "$version" --arg hash "$actual_exe_hash"',
         "'.sourceCommit == $sha and .version == $version and .fixtureBuild == false and .sha256 == $hash' distribution-info.json",
         """jq -e --arg hash "$actual_exe_hash" '.ok == true and .installer_sha256 == $hash' windows-distribution-evidence.json""",
+        '.bomFormat == "CycloneDX" and .specVersion == "1.6"',
         'tag="web-v$version"',
         '[[ "$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]',
         "git/matching-refs/tags/$tag",
@@ -340,9 +339,6 @@ def test_local_web_release_uses_the_verified_main_build_only_on_explicit_request
         "$tag",
         "$exe",
         "$exe.sha256",
-        "$zip",
-        "$sidecar",
-        "distribution-info.json",
-        "windows-distribution-evidence.json",
+        "$sbom",
     ]
     assert target.startswith('"$REPO" --target "$GITHUB_SHA"')
