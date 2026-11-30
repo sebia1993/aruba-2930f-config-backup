@@ -13,7 +13,6 @@ import sqlite3
 import sys
 import threading
 import time
-import webbrowser
 from contextlib import ExitStack, closing, contextmanager, suppress
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,10 +22,26 @@ from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "core"))
-from localweb.jobs import MANUAL_ACTIONS, Busy, Jobs  # noqa: E402
-from localweb.ping_tools import PingAccountRequired  # noqa: E402
+from localweb.windows_shell import (  # noqa: E402
+    ShellError,
+    application_mutex,
+    load_product,
+    open_application,
+    startup_handoff,
+    write_lifecycle_event,
+    write_startup_failure,
+)
 
-VERSION = "1.34.0"
+_RUNTIME_IMPORT_ERROR = None
+try:
+    from localweb.jobs import MANUAL_ACTIONS, Busy, Jobs
+    from localweb.ping_tools import PingAccountRequired
+except Exception as error:
+    # Keep the standard-library shell available to report a damaged installation
+    # before any listener or device job can start.
+    _RUNTIME_IMPORT_ERROR = error
+
+VERSION = "1.35.0"
 STATIC = {
     "/": "index.html",
     "/matrix": "matrix.html",
@@ -71,6 +86,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # URLs and form data must not enter server logs.
 
+    def _launcher(self):
+        product = getattr(self.server, "product", None)
+        return product.public_exe if product else "Start-Local-Web.cmd"
+
     def _headers(self, code, typ, size=0, **extra):
         self.send_response(code)
         self.send_header("Content-Type", typ)
@@ -87,6 +106,23 @@ class Handler(BaseHTTPRequestHandler):
         for name, value in extra.items():
             self.send_header(name, value)
         self.end_headers()
+        lifecycle = getattr(self.server, "lifecycle", None)
+        if lifecycle is not None:
+            # Only fixed route categories leave this request handler. Queries,
+            # launch links, cookies and device paths never enter diagnostics.
+            path = self.path.split("?", 1)[0]
+            if path == "/api/bootstrap":
+                lifecycle("bootstrap_response", route="bootstrap", status=code)
+            elif path in STATIC:
+                if path == "/":
+                    route = "index"
+                elif path == "/matrix":
+                    route = "matrix"
+                elif path == "/static/browser-presence.js":
+                    route = "presence_script"
+                else:
+                    route = "script" if path.endswith(".js") else "style"
+                lifecycle("static_response", route=route, status=code)
 
     def _json(self, value, code=200):
         data = json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -226,7 +262,18 @@ class Handler(BaseHTTPRequestHandler):
             pass
         return None
 
-    def _file(self, path, download=False, **extra):
+    def _document_body(self, route, write):
+        lifecycle = getattr(self.server, "lifecycle", None)
+        try:
+            write()
+        except OSError:
+            if lifecycle is not None:
+                lifecycle("document_body_failed", route=route)
+            raise
+        if lifecycle is not None:
+            lifecycle("document_body_written", route=route)
+
+    def _file(self, path, download=False, *, document_route=None, **extra):
         if download:
             extra["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(
                 path.name, safe=""
@@ -238,7 +285,10 @@ class Handler(BaseHTTPRequestHandler):
         }.get(path.suffix, mimetypes.guess_type(path.name)[0] or "application/octet-stream")
         with path.open("rb") as stream:
             self._headers(200, typ, os.fstat(stream.fileno()).st_size, **extra)
-            shutil.copyfileobj(stream, self.wfile)
+            if document_route is None:
+                shutil.copyfileobj(stream, self.wfile)
+            else:
+                self._document_body(document_route, lambda: shutil.copyfileobj(stream, self.wfile))
 
     def do_GET(self):
         if not self._trusted_host():
@@ -252,7 +302,7 @@ class Handler(BaseHTTPRequestHandler):
         if not app.is_lan and path.startswith("/start/"):
             if not secrets.compare_digest(path[7:].encode(), app.launch.encode()):
                 return self._fail(
-                    403, "실행 링크가 만료되었습니다. Start-Local-Web.cmd를 다시 여세요."
+                    403, f"실행 링크가 만료되었습니다. {self._launcher()}를 다시 여세요."
                 )
             self._headers(
                 303,
@@ -262,6 +312,9 @@ class Handler(BaseHTTPRequestHandler):
                     "Set-Cookie": f"{app.cookie_name}={app.cookie}; HttpOnly; SameSite=Strict; Path=/",
                 },
             )
+            lifecycle = getattr(app, "lifecycle", None)
+            if lifecycle is not None:
+                lifecycle("launch_redirect")
             return
         session_token = self._session_token()
         extra = {}
@@ -276,21 +329,26 @@ class Handler(BaseHTTPRequestHandler):
                 cookie = f"{app.cookie_name}={app.new_cookie()}; Secure; HttpOnly; SameSite=Strict; Path=/"
                 extra["Set-Cookie"] = cookie
             elif path == "/":
-                page = """<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Aruba 2930F 로컬 접속</title><main style="max-width:42rem;margin:12vh auto;padding:2rem;font:1.15rem/1.8 system-ui"><h1>2930F 로컬 스위치 관리</h1><p>이 브라우저에서 관리 화면을 처음 열 때는 배포 폴더의 <strong>Start-Local-Web.cmd</strong>를 실행하세요. 기본 브라우저에서 이 PC의 관리 화면이 열립니다.</p></main></html>""".encode()
+                destination = "앱 창" if getattr(app, "product", None) else "기본 브라우저"
+                page = f"""<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Aruba 2930F 로컬 접속</title><main style="max-width:42rem;margin:12vh auto;padding:2rem;font:1.15rem/1.8 system-ui"><h1>2930F 로컬 스위치 관리</h1><p>관리 화면을 열려면 <strong>{self._launcher()}</strong>를 실행하세요. {destination}에서 이 PC의 관리 화면이 열립니다.</p></main></html>""".encode()
                 self._headers(200, "text/html; charset=utf-8", len(page))
-                self.wfile.write(page)
+                self._document_body("unauthenticated_index", lambda: self.wfile.write(page))
                 return
             else:
-                return self._fail(403, "Start-Local-Web.cmd로 관리 화면을 여세요.")
+                return self._fail(403, f"{self._launcher()}로 관리 화면을 여세요.")
         try:
             if path in STATIC:
+                document_route = {"/": "index", "/matrix": "matrix"}.get(path)
                 if (
-                    path in {"/", "/matrix"}
+                    document_route is not None
                     and self.headers.get("Sec-Fetch-Mode") == "navigate"
                     and self.headers.get("Sec-Fetch-Dest") == "document"
                 ):
+                    lifecycle = getattr(app, "lifecycle", None)
+                    if lifecycle is not None:
+                        lifecycle("authenticated_document", route=document_route)
                     app.browser_opening()
-                self._file(ROOT / "static" / STATIC[path], **extra)
+                self._file(ROOT / "static" / STATIC[path], document_route=document_route, **extra)
             elif path == "/api/bootstrap":
                 self._json(
                     dict(
@@ -582,14 +640,38 @@ class LocalServer(ThreadingHTTPServer):
         self._browser_lock = threading.Lock()
         self._browsers = set()
         self._close_after = None
+        self._close_reason = None
         self._stopping = False
+        self._startup_ready = None
+        self._lifecycle_directory = None
+        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_count = 0
+        self._lifecycle_terminal = set()
+        self._serving_recorded = False
         super().__init__(*args, **kwargs)
+
+    def lifecycle(self, event, **fields):
+        if self._lifecycle_directory is None:
+            return
+        with self._lifecycle_lock:
+            # These are startup/closure diagnostics, not an HTTP access log.
+            # Bound both a process's output and the helper's rotated files.
+            if event in {"automatic_shutdown", "manual_shutdown", "stopped"}:
+                if event in self._lifecycle_terminal:
+                    return
+                self._lifecycle_terminal.add(event)
+            elif self._lifecycle_count >= 128:
+                return
+            else:
+                self._lifecycle_count += 1
+            write_lifecycle_event(self._lifecycle_directory, event, **fields)
 
     def browser_opening(self):
         # A top-level navigation can be closed before its JavaScript attaches.
         with self._browser_lock:
             if not self._browsers and not self._stopping:
                 self._close_after = time.monotonic() + self.browser_attach_grace
+                self._close_reason = "attachment_timeout"
 
     @contextmanager
     def browser_connection(self, connection):
@@ -598,39 +680,59 @@ class LocalServer(ThreadingHTTPServer):
                 raise Busy("서버를 종료하고 있습니다.")
             self._browsers.add(connection)
             self._close_after = None
+            self._close_reason = None
+            count = len(self._browsers)
+        self.lifecycle("presence_attached", active_browsers=count)
         try:
             yield
         finally:
             with self._browser_lock:
                 self._browsers.discard(connection)
+                count = len(self._browsers)
                 if not self._browsers and not self._stopping:
                     self._close_after = time.monotonic() + self.browser_close_grace
+                    self._close_reason = "last_presence_closed"
+            self.lifecycle("presence_detached", active_browsers=count)
 
     def claim_shutdown(self):
         with self._browser_lock:
             self.jobs.claim_shutdown()
             self._stopping = True
+            count = len(self._browsers)
+        self.lifecycle("manual_shutdown", active_browsers=count)
 
     def service_actions(self):
+        # BaseServer invokes this only after entering its serving loop. The
+        # callback is installed after browser opening succeeds, never at spawn.
+        serving, shutdown, shutdown_reason = False, False, None
         with self._browser_lock:
             if self._stopping:
                 return
+            if self._startup_ready is not None:
+                ready, self._startup_ready = self._startup_ready, None
+                ready()
+            if not self._serving_recorded:
+                serving = self._serving_recorded = True
             if self._close_after is None:
                 self.jobs.tick_monitor()
-                return
-            if time.monotonic() < self._close_after:
-                return
-            self.jobs.invalidate_pending("마지막 브라우저 연결이 종료되어 예약을 취소했습니다.")
-            self.jobs.stop_monitor()
-            try:
-                self.jobs.claim_shutdown()
-            except Busy:
-                # A running operation owns the device until it has saved its result.
-                self._close_after = time.monotonic() + 0.5
-                return
-            self._stopping = True
-        # BaseServer.shutdown() must be called outside the serve_forever thread.
-        threading.Thread(target=self.shutdown, daemon=True).start()
+            elif time.monotonic() >= self._close_after:
+                self.jobs.invalidate_pending("마지막 브라우저 연결이 종료되어 예약을 취소했습니다.")
+                self.jobs.stop_monitor()
+                try:
+                    self.jobs.claim_shutdown()
+                except Busy:
+                    # A running operation owns the device until it has saved its result.
+                    self._close_after = time.monotonic() + 0.5
+                else:
+                    self._stopping = True
+                    shutdown = True
+                    shutdown_reason = self._close_reason
+        if serving:
+            self.lifecycle("serving")
+        if shutdown:
+            self.lifecycle("automatic_shutdown", reason=shutdown_reason, active_browsers=0)
+            # BaseServer.shutdown() must be called outside the serve_forever thread.
+            threading.Thread(target=self.shutdown, daemon=True).start()
 
     def server_close(self):
         with self._browser_lock:
@@ -644,6 +746,7 @@ class LocalServer(ThreadingHTTPServer):
                 with suppress(OSError):
                     connection.shutdown(socket.SHUT_RDWR)
         super().server_close()
+        self.lifecycle("stopped")
 
     def handle_error(self, request, client_address):
         pass  # Browser navigation may close an in-flight request.
@@ -653,7 +756,7 @@ def state(directory):
     return directory / "server-info.json"
 
 
-def open_existing(directory, no_browser):
+def open_existing(directory, no_browser, product=None):
     opener = build_opener(ProxyHandler({}))
     for _ in range(60):
         try:
@@ -662,23 +765,30 @@ def open_existing(directory, no_browser):
             address = f"http://127.0.0.1:{port}"
             with closing(opener.open(address + "/health", timeout=0.6)) as response:
                 health = json.load(response)
-            if (
+            valid = (
                 health.get("service") == "aruba2930f-local"
                 and health.get("instance") == info["instance"]
-            ):
-                if not no_browser:
-                    webbrowser.open(address + "/start/" + info["launch"])
-                return
+            )
         except OSError, KeyError, ValueError:
             pass
+        else:
+            if valid:
+                if not no_browser:
+                    open_application(
+                        address + "/start/" + info["launch"], product, directory, reuse=True
+                    )
+                return
         time.sleep(0.15)
     raise RuntimeError("실행 중인 서버의 응답을 기다리는 중입니다. 잠시 후 다시 여세요.")
 
 
-def start(directory, port, no_browser):
+def start(directory, port, no_browser, *, startup_ready=None):
+    if _RUNTIME_IMPORT_ERROR is not None:
+        raise _RUNTIME_IMPORT_ERROR
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / "instance.lock").open("a+b") as lock:
+    product = load_product(ROOT)
+    with application_mutex(product), (directory / "instance.lock").open("a+b") as lock:
         lock.seek(0, 2)
         if lock.tell() == 0:
             lock.write(b"0")
@@ -687,7 +797,12 @@ def start(directory, port, no_browser):
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
-            return open_existing(directory, no_browser)
+            result = open_existing(directory, no_browser, product)
+            # The existing instance has passed its identity/health check and
+            # the requested activation has completed without an exception.
+            if startup_ready is not None:
+                startup_ready()
+            return result
         try:
             server = LocalServer(("127.0.0.1", port), Handler)
         except OSError as exc:
@@ -697,6 +812,8 @@ def start(directory, port, no_browser):
         with server:
             from localweb.sharing import Sharing
 
+            server.product = product
+            server._lifecycle_directory = directory if product else None
             server.jobs = Jobs(directory)
             server.sharing = Sharing(server, directory)
             server.launch, server.cookie, server.token = (
@@ -709,20 +826,27 @@ def start(directory, port, no_browser):
                 instance=server.instance,
                 launch=server.launch,
                 version=VERSION,
+                pid=os.getpid(),
+                browserMode="edge-app" if product else "default-browser",
             )
             tmp = state(directory).with_suffix(".tmp")
             tmp.write_text(json.dumps(info), encoding="utf-8")
             tmp.replace(state(directory))
             try:
                 if not no_browser:
-                    webbrowser.open(f"http://127.0.0.1:{server.server_port}/start/{server.launch}")
+                    open_application(
+                        f"http://127.0.0.1:{server.server_port}/start/{server.launch}",
+                        product,
+                        directory,
+                    )
+                server._startup_ready = startup_ready
                 server.serve_forever(poll_interval=0.2)
             finally:
                 server.sharing.close()
                 state(directory).unlink(missing_ok=True)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version=f"Aruba2930F Local Web {VERSION}")
     parser.add_argument("--smoke-test", action="store_true")
@@ -730,44 +854,81 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path(os.environ["LOCALAPPDATA"]) / "Aruba2930FLocalWeb" / "data",
     )
     parser.add_argument("--no-browser", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    directory = args.data_dir or Path(os.environ["LOCALAPPDATA"]) / "Aruba2930FLocalWeb" / "data"
+    download_owns_error_ui = False
     try:
-        if args.smoke_test:
-            from tempfile import TemporaryDirectory
+        with ExitStack() as startup:
+            product = load_product(ROOT)
+            ready = startup.enter_context(startup_handoff(product))
+            # Only a verified existing event from this product/current SID can
+            # transfer error UI ownership. Direct shortcuts keep their dialog.
+            download_owns_error_ui = ready is not None
 
-            with TemporaryDirectory() as temp, LocalServer(("127.0.0.1", 0), Handler) as server:
-                server.jobs = Jobs(Path(temp))
-                server.instance = secrets.token_hex(16)
-                for asset in STATIC.values():
-                    if not (ROOT / "static" / asset).is_file():
-                        raise FileNotFoundError(asset)
-                probe = threading.Thread(target=server.handle_request, daemon=True)
-                probe.start()
-                with build_opener(ProxyHandler({})).open(
-                    f"http://127.0.0.1:{server.server_port}/health", timeout=5
-                ) as res:
-                    if json.load(res)["instance"] != server.instance:
-                        raise RuntimeError("health probe")
-                probe.join(5)
-            print(json.dumps({"version": VERSION, "ok": True}))
-        else:
-            start(args.data_dir, args.port, args.no_browser)
+            def acknowledge_ready():
+                nonlocal download_owns_error_ui
+                ready()
+                # The download launcher may detach now. Later runtime errors
+                # belong to this application and must retain their own dialog.
+                download_owns_error_ui = False
+
+            if _RUNTIME_IMPORT_ERROR is not None:
+                raise _RUNTIME_IMPORT_ERROR
+            if args.data_dir is None and product:
+                directory = Path(os.environ["LOCALAPPDATA"]) / product.data_subdir / "data"
+            if args.smoke_test:
+                from tempfile import TemporaryDirectory
+
+                with TemporaryDirectory() as temp, LocalServer(("127.0.0.1", 0), Handler) as server:
+                    server.jobs = Jobs(Path(temp))
+                    server.instance = secrets.token_hex(16)
+                    for asset in STATIC.values():
+                        if not (ROOT / "static" / asset).is_file():
+                            raise FileNotFoundError(asset)
+                    probe = threading.Thread(target=server.handle_request, daemon=True)
+                    probe.start()
+                    with build_opener(ProxyHandler({})).open(
+                        f"http://127.0.0.1:{server.server_port}/health", timeout=5
+                    ) as res:
+                        if json.load(res)["instance"] != server.instance:
+                            raise RuntimeError("health probe")
+                    probe.join(5)
+                print(json.dumps({"version": VERSION, "ok": True}))
+            elif ready is None:
+                start(directory, args.port, args.no_browser)
+            else:
+                start(directory, args.port, args.no_browser, startup_ready=acknowledge_ready)
+        return 0
     except Exception as exc:
-        from aruba2930f_backup.diagnostics import diagnostic_code_for_exception
+        try:
+            from aruba2930f_backup.diagnostics import diagnostic_code_for_exception
 
-        diagnostic = diagnostic_code_for_exception(exc, version=VERSION)
-        if sys.stderr is not None:
-            print(f"Startup diagnostic: {diagnostic}", file=sys.stderr)
-            raise
-        import ctypes
-
-        ctypes.windll.user32.MessageBoxW(
-            0,
-            f"로컬 서버를 시작할 수 없습니다. ZIP 압축 해제와 데이터 폴더의 쓰기 권한을 확인하세요.\n진단 코드 {diagnostic}",
-            "Aruba 2930F",
-            0x10,
+            diagnostic = diagnostic_code_for_exception(exc, version=VERSION)
+        except Exception:
+            diagnostic = "STARTUP-RUNTIME-UNAVAILABLE"
+        write_startup_failure(directory, diagnostic, exc)
+        installed = (ROOT / "product.json").is_file()
+        guidance = (
+            "설치 파일의 복구 기능과 데이터 폴더의 쓰기 권한을 확인하세요."
+            if installed
+            else "ZIP 압축 해제와 데이터 폴더의 쓰기 권한을 확인하세요."
         )
-        sys.exit(1)
+        message = (
+            str(exc)
+            if isinstance(exc, ShellError)
+            else f"로컬 서버를 시작할 수 없습니다. {guidance}"
+        )
+        message += f"\n진단 코드 {diagnostic}"
+        if sys.stderr is not None:
+            print(message, file=sys.stderr)
+        elif not download_owns_error_ui:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(0, message, "Aruba 2930F", 0x10)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

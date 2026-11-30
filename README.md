@@ -3,6 +3,12 @@
 [![CI](https://github.com/sebia1993/aruba-2930f-config-backup/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sebia1993/aruba-2930f-config-backup/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+## Windows 11 단일 EXE 배포 (1.35.0 개발)
+
+다음 배포의 기본 실행 파일은 **Aruba2930F.exe 하나**입니다. 처음 열면 현재 사용자에게 설치한 뒤 앱을 실행하고, 같은 버전이나 더 높은 버전이 설치되어 있으면 기존 앱을 바로 엽니다. 새 버전은 기존 설정·DB·백업을 유지하며 업데이트합니다. 실행 중인 창을 다시 열면 해당 창을 복원합니다.
+
+Python이나 개발 도구를 설치할 필요가 없습니다. 프로그램과 데이터 경로를 분리했으며, 기존 로컬 웹 데이터 경로를 그대로 사용합니다. 업데이트할 때는 진행 중인 작업을 마친 뒤 **서버 종료**를 선택하세요. [설치·실행·복구 정책](docs/WINDOWS_DISTRIBUTION.md)에서 동작과 검증 범위를 확인할 수 있습니다. 이 개발 브랜치의 EXE는 GitHub Actions 검토용 산출물이며, 기존 릴리스는 아래 링크에서 계속 받을 수 있습니다.
+
 ## 브라우저에서 사용하는 로컬 웹
 
 로컬 웹 v1.34.0에서는 엑셀에서 열 제목과 장비 행을 복사해 붙여넣고 **Ping 시작**을 누르면 장비 계정을 확인한 뒤 한 행의 SW IP에 GW·BB·NMS용 SSH 세션을 각각 동시에 열어 Ping을 실행합니다. 같은 화면에서 목적지당 횟수와 간격을 정합니다. 기본값은 연속 5회이며, 여러 장비를 연속 측정할 때는 한 장비가 끝나는 대로 다음 장비를 시작합니다. 장애 이력 비교와 경로 진단도 지원합니다. 실행 절차와 측정 한도는 [로컬 웹 기능 안내](local-web/FEATURES_KO.md)를 참고하세요.
