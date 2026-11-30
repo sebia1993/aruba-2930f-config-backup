@@ -2365,7 +2365,10 @@ class Trial:
                     }
             if (
                 self.phase == "first_plain_install_and_automatic_launch"
-                and self.record.get("window_waits")
+                and (
+                    self.record.get("window_waits")
+                    or (self.record.get("server_2022_comparison") and self.record["executions"])
+                )
                 and self.record.get("shutdown_stage") == "complete"
             ):
                 try:

@@ -426,7 +426,9 @@ def test_fixture_windows_comparison_is_exact(
 def test_comparison_receipt_is_not_release_qualification(comparison, tmp_path, monkeypatch):
     trial = fixture.Trial(
         SimpleNamespace(
-            output=tmp_path / "receipt.json", diagnostics_only=False, server_2022_comparison=comparison
+            output=tmp_path / "receipt.json",
+            diagnostics_only=False,
+            server_2022_comparison=comparison,
         )
     )
     monkeypatch.setattr(trial, "run", trial.complete)
@@ -450,3 +452,49 @@ def test_failed_comparison_remains_failed(tmp_path, monkeypatch):
     assert trial.execute() == 1
     assert not trial.record["comparison_passed"]
     assert not trial.record["passed"]
+
+
+@pytest.mark.parametrize(
+    "comparison,executed,window_wait,clean,first,expected",
+    [
+        (True, True, False, True, True, True),
+        (False, True, False, True, True, False),
+        (False, True, True, True, True, True),
+        (True, False, False, True, True, False),
+        (True, True, False, False, True, False),
+        (True, True, False, True, False, False),
+    ],
+)
+def test_failed_launch_probe_scope(
+    comparison, executed, window_wait, clean, first, expected, tmp_path, monkeypatch
+):
+    output = tmp_path / "receipt.json"
+    trial = fixture.Trial(
+        SimpleNamespace(output=output, diagnostics_only=False, server_2022_comparison=comparison)
+    )
+    phase = "first_plain_install_and_automatic_launch" if first else "later_phase"
+
+    def fail():
+        trial.phase = phase
+        trial.ready_for_cleanup = True
+        if executed:
+            trial.record["executions"].append({"phase": phase})
+        if window_wait:
+            trial.record["window_waits"] = [{}]
+        raise RuntimeError("synthetic launch failure")
+
+    def stop():
+        trial.record["shutdown_stage"] = "complete" if clean else "incomplete"
+
+    probe = Mock(return_value={"script_callback_received": True})
+    monkeypatch.setattr(trial, "run", fail)
+    monkeypatch.setattr(trial, "stop", stop)
+    monkeypatch.setattr(trial, "capture_diagnostics", Mock())
+    monkeypatch.setattr(trial, "diagnose_edge_rendering", probe)
+    assert trial.execute() == 1
+    receipt = json.loads(output.read_text(encoding="utf-8"))
+    assert not receipt["ok"] and not receipt["passed"]
+    assert not receipt.get("comparison_passed", False)
+    assert receipt["failure"]["type"] == "RuntimeError"
+    assert bool(probe.call_count) is expected
+    assert ("independent_edge_render_probe" in receipt) is expected
