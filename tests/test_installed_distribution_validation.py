@@ -6,9 +6,11 @@ import copy
 import importlib.util
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.request import ProxyHandler, build_opener
 
 import pytest
 
@@ -215,3 +217,49 @@ def test_visible_window_requires_original_backend_to_still_be_healthy(tmp_path, 
         with pytest.raises(RuntimeError, match="original healthy backend"):
             trial.running("1.35.0")
     assert trial.server.call_count == 2
+
+
+@pytest.mark.parametrize("send_script", [True, False])
+def test_edge_render_probe_separates_document_and_script(monkeypatch, tmp_path, send_script):
+    requests = []
+    with ThreadPoolExecutor(max_workers=1) as executor:
+
+        def spawn(arguments, **kwargs):
+            assert arguments[2] == "--user-data-dir=" + str(tmp_path / "profile")
+            assert arguments[3:] == ["--no-first-run", "--no-default-browser-check"]
+            url = arguments[1].removeprefix("--app=")
+
+            def browser():
+                opener = build_opener(ProxyHandler({}))
+                with opener.open(url, timeout=3) as response:
+                    assert b"Synthetic fixture" in response.read()
+                if send_script:
+                    with opener.open(url + "/rendered", timeout=3) as response:
+                        assert response.status == 204
+
+            requests.append(executor.submit(browser))
+            return SimpleNamespace(poll=lambda: None)
+
+        monkeypatch.setattr(fixture.subprocess, "Popen", spawn)
+        result = fixture.edge_render_probe(
+            "edge", tmp_path / "profile", lambda *_: {"owned_windows": 0}, timeout=2
+        )
+        for request in requests:
+            request.result(timeout=4)
+    assert result["document_written"] is True
+    assert result["script_callback_received"] is send_script
+    assert "127.0.0.1" not in json.dumps(result)
+
+
+def test_edge_render_probe_observation_error_does_not_hide_result(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        fixture.subprocess, "Popen", lambda *a, **k: SimpleNamespace(poll=lambda: 1)
+    )
+    observe = Mock(side_effect=RuntimeError("synthetic-private-observation"))
+    result = fixture.edge_render_probe("edge", tmp_path / "profile", observe, timeout=0)
+    assert result == {
+        "document_written": False,
+        "script_callback_received": False,
+        "launcher_exit_code": 1,
+        "observation_error": "RuntimeError",
+    }

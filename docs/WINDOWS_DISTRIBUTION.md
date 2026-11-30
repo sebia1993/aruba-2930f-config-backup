@@ -316,6 +316,20 @@ SID만 제한 SID 목록으로 지정한 합성 제한 토큰을 사용한다. �
 참고: [Windows 제한 토큰의 두 접근 검사](https://learn.microsoft.com/en-us/windows/win32/secauthz/restricted-tokens),
 [Chromium 제한 토큰 구성](https://github.com/chromium/chromium/blob/main/sandbox/win/src/restricted_token_utils.cc).
 
+최초 앱 창 검사 실패 후 서버의 정상 종료가 확인되면 같은 시험 오케스트레이터
+토큰/데스크톱에서 제품과 독립된 합성 loopback 페이지를 새 Edge 프로필로 최대
+20초 동안 열어 본문 전송과 JavaScript callback을 분리한다. 실제 앱의 인증,
+데이터, 자산, 연결 유지 코드는 사용하지 않는다. 동일한 브라우저 시작 인수를
+사용하며 sandbox/보안 정책을 변경하지 않는다. 원래 앱의 오류 창이 남아 있어도
+합성 프로필을 구분한다. 진단은 성공한 lifecycle 검증에 추가하지 않으며 실패한
+검증을 통과로 바꾸지 않는다. 기록은 고정된 성공 여부, 런처 종료 코드, 관측된
+소유 프로세스/창 수 및 오류 종류만 포함한다. 원문 URL, 페이지, 명령줄과 제목은
+기록하지 않는다. 정확한 시험 SID·합성 프로필·실행 파일·app 인수가 일치한
+창에만 현재 HWND/PID와 실행 파일을 재확인하여 WM_CLOSE를 전달한다. 닫지
+못한 합성 프로세스는 기존 일회용 시험 계정의 teardown 정책을 유지하며 강제
+종료하지 않는다. 합성 페이지까지 실패하면 제품 코드와 독립된 브라우저/시험
+환경의 문제 가능성이 높아지나 Windows 11 실제 환경의 정상/실패를 단정하지 않는다.
+
 ### 사용자 Windows 11 PC에서 확인할 항목
 
 1. Python이 없는 표준 사용자 계정에서 EXE 더블클릭으로 설치·앱 열기.

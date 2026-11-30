@@ -24,7 +24,9 @@ from contextlib import closing
 from ctypes import wintypes
 from datetime import UTC, datetime
 from http.cookiejar import CookieJar
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
+from threading import Event
 from urllib.error import URLError
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
@@ -55,6 +57,75 @@ def atomic_json(path: Path, value):
     pending = path.with_suffix(path.suffix + ".tmp")
     pending.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
     pending.replace(path)
+
+
+def edge_render_probe(edge, profile, observe, timeout=20):
+    """Independent, synthetic, same-token browser test; never a product pass."""
+    page = "/" + uuid.uuid4().hex
+    callback = page + "/rendered"
+    document_written, script_received = Event(), Event()
+    body = (
+        '<!doctype html><meta charset="utf-8"><title>Aruba fixture render probe</title>'
+        f'<p>Synthetic fixture</p><script>fetch("{callback}")</script>'
+    ).encode("ascii")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == page:
+                status, content, event = 200, body, document_written
+            elif self.path == callback:
+                status, content, event = 204, b"", script_received
+            else:
+                status, content, event = 404, b"", None
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(content)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(content)
+                self.wfile.flush()
+                if event is not None:
+                    event.set()
+            except OSError:
+                return
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.timeout = 0.2
+        url = f"http://127.0.0.1:{server.server_port}{page}"
+        child = subprocess.Popen(
+            [
+                str(edge),
+                "--app=" + url,
+                "--user-data-dir=" + str(profile),
+                "--no-first-run",
+                "--no-default-browser-check",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not (
+            document_written.is_set() and script_received.is_set()
+        ):
+            server.handle_request()
+        result = {
+            "document_written": document_written.is_set(),
+            "script_callback_received": script_received.is_set(),
+            "launcher_exit_code": child.poll(),
+        }
+        # Inspect and close only the synthetic profile. Neither its URL nor
+        # browser-controlled strings are retained in the receipt.
+        try:
+            result["observation"] = observe(profile, url)
+        except Exception as exc:
+            result["observation_error"] = type(exc).__name__
+    return result
 
 
 def diagnostic_text(value, limit=8192):
@@ -2113,6 +2184,66 @@ class Trial:
         self.record["passed"] = True
         self.record["phase"] = "complete"
 
+    def diagnose_edge_rendering(self):
+        """Run only after the real first-launch failure and graceful server shutdown."""
+        edge = next(
+            (
+                path
+                for variable in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")
+                if os.environ.get(variable)
+                and (
+                    path := Path(os.environ[variable]) / "Microsoft/Edge/Application/msedge.exe"
+                ).is_file()
+            ),
+            None,
+        )
+        if edge is None:
+            raise RuntimeError("Edge executable not found for independent fixture probe")
+        profile = self.args.output.parent / ("edge-render-probe-" + uuid.uuid4().hex)
+        profile.mkdir()
+
+        def observe(expected_profile, url):
+            snapshot = self.win.owned_processes(
+                self.record["identity"]["sid"], expected_profile, url
+            )
+            scoped = [
+                row
+                for row in snapshot["processes"]
+                if row.get("edge", {}).get("expected_executable_matches")
+                and row["edge"].get("profile_argument_matches")
+            ]
+            browsers = [
+                row
+                for row in scoped
+                if row["edge"]["kind"] == "browser" and row["edge"].get("app_argument_matches")
+            ]
+            windows = [
+                window
+                for window in self.win.owned_windows(browsers)
+                if window["class"] == "Chrome_WidgetWin_1" and window["visible"]
+            ]
+            closed = 0
+            for window in windows:
+                pid = wintypes.DWORD()
+                self.win.user.GetWindowThreadProcessId(window["hwnd"], ctypes.byref(pid))
+                image = self.win.image(pid.value)
+                if (
+                    pid.value == window["pid"]
+                    and image is not None
+                    and image.resolve() == edge.resolve()
+                    and self.win.user.PostMessageW(window["hwnd"], 0x0010, 0, 0)
+                ):
+                    closed += 1
+            return {
+                "processes_truncated": snapshot["truncated"],
+                "owned_browser_count": len(browsers),
+                "observed_renderer_count": sum(row["edge"]["kind"] == "renderer" for row in scoped),
+                "owned_visible_windows": len(windows),
+                "close_messages_accepted": closed,
+            }
+
+        return edge_render_probe(edge, profile, observe)
+
     def execute(self):
         try:
             if self.args.diagnostics_only:
@@ -2145,6 +2276,19 @@ class Trial:
                         "stage": self.record.get("shutdown_stage"),
                         **diagnostic_error(cleanup),
                     }
+            if (
+                self.phase == "first_plain_install_and_automatic_launch"
+                and self.record.get("window_waits")
+                and self.record.get("shutdown_stage") == "complete"
+            ):
+                try:
+                    self.record["independent_edge_render_probe"] = self.diagnose_edge_rendering()
+                except Exception as probe_error:
+                    self.record["independent_edge_render_probe"] = {
+                        "error_type": type(probe_error).__name__,
+                        "winerror": getattr(probe_error, "winerror", None),
+                    }
+                atomic_json(self.args.output, self.record)
             print(
                 "Windows distribution validation failed in "
                 + self.phase
