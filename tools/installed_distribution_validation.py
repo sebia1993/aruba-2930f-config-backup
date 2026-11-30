@@ -1147,6 +1147,26 @@ class Windows:
         native.NtQueryDirectoryObject.restype = ctypes.c_int32
         native.RtlNtStatusToDosError.argtypes = [ctypes.c_int32]
         native.RtlNtStatusToDosError.restype = ctypes.c_uint32
+        native.NtCreateDirectoryObjectEx.argtypes = [
+            ctypes.POINTER(wintypes.HANDLE),
+            ctypes.c_uint32,
+            ctypes.POINTER(ObjectAttributes),
+            wintypes.HANDLE,
+            wintypes.ULONG,
+        ]
+        native.NtCreateDirectoryObjectEx.restype = ctypes.c_int32
+        native.NtCreateLowBoxToken.argtypes = [
+            ctypes.POINTER(wintypes.HANDLE),
+            wintypes.HANDLE,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.c_void_p,
+        ]
+        native.NtCreateLowBoxToken.restype = ctypes.c_int32
 
         self.advapi.ConvertStringSidToSidW.argtypes = [
             wintypes.LPCWSTR,
@@ -1196,6 +1216,11 @@ class Windows:
                 f"\\Sessions\\{session}\\AppContainerNamedObjects",
                 0x0002000F,
             ),
+            ("session_windows", f"\\Sessions\\{session}\\Windows", 0x00020003),
+            ("session_bnolinks", f"\\Sessions\\{session}\\BNOLINKS", 0x00020003),
+            ("bno_restricted", f"\\Sessions\\{session}\\BaseNamedObjects\\Restricted", 0x00020003),
+            ("rpc_control", "\\RPC Control", 0x00020003),
+            ("global_bno", "\\BaseNamedObjects", 0x00020003),
         ):
             status, handle = open_dir(path, mask)
             try:
@@ -1248,6 +1273,44 @@ class Windows:
                 if handle:
                     self.kernel.CloseHandle(handle)
 
+        # Direct NtCreateDirectoryObjectEx probe in AppContainerNamedObjects with BNO shadow.
+        dir_create_probe = {}
+        ac_st, ac_h = open_dir(f"\\Sessions\\{session}\\AppContainerNamedObjects", 0x0002000F)
+        bno_st, bno_h = open_dir(f"\\Sessions\\{session}\\BaseNamedObjects", 0x00020003)
+        try:
+            if ac_st == 0 and ac_h and bno_st == 0 and bno_h:
+                sub_name = "S-1-15-2-1-2-3-4-5-6-7"
+                sub_text = ctypes.create_unicode_buffer(sub_name)
+                sub_len = len(sub_name.encode("utf-16-le"))
+                sub_us = UnicodeString(sub_len, sub_len + 2, ctypes.cast(sub_text, ctypes.c_void_p))
+                sub_oa = ObjectAttributes()
+                sub_oa.length = ctypes.sizeof(sub_oa)
+                sub_oa.root_directory = ac_h
+                sub_oa.object_name = ctypes.pointer(sub_us)
+                created_dir = wintypes.HANDLE()
+                cst = native.NtCreateDirectoryObjectEx(
+                    ctypes.byref(created_dir), 0x000F000F, ctypes.byref(sub_oa), bno_h, 0
+                )
+                try:
+                    dir_create_probe = {
+                        "ntstatus_hex": f"0x{cst & 0xFFFFFFFF:08X}",
+                        "winerror": int(native.RtlNtStatusToDosError(cst)),
+                        "created": cst == 0 and bool(created_dir),
+                    }
+                finally:
+                    if created_dir:
+                        self.kernel.CloseHandle(created_dir)
+            else:
+                dir_create_probe = {
+                    "ac_ntstatus_hex": f"0x{ac_st & 0xFFFFFFFF:08X}",
+                    "bno_ntstatus_hex": f"0x{bno_st & 0xFFFFFFFF:08X}",
+                }
+        finally:
+            if bno_h:
+                self.kernel.CloseHandle(bno_h)
+            if ac_h:
+                self.kernel.CloseHandle(ac_h)
+
         pkg_sid = ctypes.c_void_p()
         null_sid = ctypes.c_void_p()
         token = wintypes.HANDLE()
@@ -1279,6 +1342,25 @@ class Windows:
             if self.advapi.OpenProcessToken(
                 self.kernel.GetCurrentProcess(), 0x000F01FF, ctypes.byref(token)
             ):
+                nt_out = wintypes.HANDLE()
+                nt_st = native.NtCreateLowBoxToken(
+                    ctypes.byref(nt_out),
+                    token,
+                    0x000F01FF,
+                    None,
+                    pkg_sid,
+                    0,
+                    None,
+                    0,
+                    None,
+                )
+                if nt_out:
+                    self.kernel.CloseHandle(nt_out)
+                token_results["nt_create_lowbox_no_handles"] = {
+                    "ntstatus_hex": f"0x{nt_st & 0xFFFFFFFF:08X}",
+                    "winerror": int(native.RtlNtStatusToDosError(nt_st)),
+                    "ok": nt_st == 0,
+                }
                 try_lowbox("normal_primary", token)
                 restrict_one = SidAttributes(null_sid, 0)
                 if self.advapi.CreateRestrictedToken(
@@ -1313,6 +1395,7 @@ class Windows:
         return {
             "directories": directories,
             "appcontainer_named_objects_occupancy": ac_occupancy,
+            "nt_create_dir_ex_probe": dir_create_probe,
             "create_appcontainer_token": token_results,
         }
 

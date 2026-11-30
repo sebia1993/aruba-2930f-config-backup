@@ -228,6 +228,10 @@ public static class ArubaDistributionFixtureLogon {
     }
 
     private static byte[] WithFixtureAce(byte[] original, SecurityIdentifier sid, int access) {
+        return WithFixtureAce(original, sid, access, AceFlags.None);
+    }
+
+    private static byte[] WithFixtureAce(byte[] original, SecurityIdentifier sid, int access, AceFlags flags) {
         var descriptor = new RawSecurityDescriptor(original, 0);
         RawAcl acl = descriptor.DiscretionaryAcl;
         if (acl == null) throw new InvalidOperationException("Cannot safely extend a NULL DACL");
@@ -235,9 +239,9 @@ public static class ArubaDistributionFixtureLogon {
         for (int index = 0; index < acl.Count; index++) {
             if ((acl[index].AceFlags & AceFlags.Inherited) != 0) { insertion = index; break; }
         }
-        // A single non-inheriting ACE for this newly created SID. Do not change
-        // owner, SACL, inheritance, other principals or other desktops.
-        acl.InsertAce(insertion, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, access, sid, false, null));
+        // Scoped ACE for this newly created SID only. Do not change owner,
+        // SACL, existing principals, or other desktops.
+        acl.InsertAce(insertion, new CommonAce(flags, AceQualifier.AccessAllowed, access, sid, false, null));
         byte[] updated = new byte[descriptor.BinaryLength];
         descriptor.GetBinaryForm(updated, 0);
         return updated;
@@ -434,6 +438,7 @@ public static class ArubaDistributionFixtureLogon {
         private SecurityIdentifier fixtureSid;
         private readonly List<string> logonSids = new List<string>();
         private readonly int leaseAccessMask;
+        private readonly bool grantInheritAll;
         private bool changed;
         public uint SessionId { get; private set; }
         public string DirectoryName { get; private set; }
@@ -441,14 +446,25 @@ public static class ArubaDistributionFixtureLogon {
         public bool Restored { get; private set; }
         public string[] GrantedLogonSids { get { return logonSids.ToArray(); } }
         public string[] OriginalLogonAceMasks { get; private set; }
+        public string[] OriginalDaclSummary { get; private set; }
         // READ_CONTROL plus query, traverse, object creation and subdirectory
         // creation (GENERIC_READ | GENERIC_WRITE for an Object Manager directory).
-        // kernelbase!BasepCreateLowBoxObjectDirectories (CreateAppContainerToken)
-        // opens session directories with GENERIC_READ/READ_CONTROL. This is not
-        // DIRECTORY_ALL_ACCESS: no DELETE, WRITE_DAC, WRITE_OWNER or inheritance.
+        // Matches Windows csrss.exe native logon ACE (0x0002000F:flags=0x00) on
+        // BaseNamedObjects and AppContainerNamedObjects, paired with InheritOnly
+        // GENERIC_ALL (0x10000000:flags=0x0B) for child objects created inside.
         public const int AccessMask = 0x0002000F;
+        public const int InheritAllAccessMask = 0x10000000;
+        public const AceFlags InheritOnlyAllFlags = AceFlags.ObjectInherit | AceFlags.ContainerInherit | AceFlags.InheritOnly;
         // Read/traverse-only mask for \Sessions\<N> root directory.
         public const int ReadTraverseAccessMask = 0x00020003;
+
+        private static string RedactSidCategory(SecurityIdentifier sid) {
+            if (sid == null) return "null";
+            string v = sid.Value;
+            if (v.StartsWith("S-1-5-5-", StringComparison.Ordinal)) return "logon_sid";
+            if (v.StartsWith("S-1-5-21-", StringComparison.Ordinal)) return "domain_or_local_user";
+            return v;
+        }
 
         private static string[] ExtractLogonAceMasks(byte[] descriptor) {
             var masks = new List<string>();
@@ -466,9 +482,30 @@ public static class ArubaDistributionFixtureLogon {
             return masks.ToArray();
         }
 
-        internal NamespaceLease(string sid, string relativeDirectory, int mask) {
+        private static string[] ExtractDaclSummary(byte[] descriptor) {
+            var rows = new List<string>();
+            RawAcl acl = new RawSecurityDescriptor(descriptor, 0).DiscretionaryAcl;
+            if (acl != null) {
+                for (int index = 0; index < acl.Count && index < 32; index++) {
+                    var ace = acl[index] as CommonAce;
+                    if (ace != null) {
+                        rows.Add(String.Format(
+                            CultureInfo.InvariantCulture,
+                            "{0}:{1}:0x{2:X8}:flags=0x{3:X2}",
+                            ace.AceQualifier == AceQualifier.AccessAllowed ? "A" : "D",
+                            RedactSidCategory(ace.SecurityIdentifier),
+                            unchecked((uint)ace.AccessMask),
+                            (byte)ace.AceFlags));
+                    }
+                }
+            }
+            return rows.ToArray();
+        }
+
+        internal NamespaceLease(string sid, string relativeDirectory, int mask, bool inheritAll) {
             fixtureSid = new SecurityIdentifier(sid);
             leaseAccessMask = mask;
+            grantInheritAll = inheritAll;
             SessionId = CurrentInteractiveSession();
             DirectoryName = relativeDirectory.Length == 0
                 ? "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture)
@@ -478,6 +515,7 @@ public static class ArubaDistributionFixtureLogon {
                 original = ReadNamespaceDacl(directory);
                 NativeDaclBytes(original); // Refuse a missing or unrestricted NULL DACL.
                 OriginalLogonAceMasks = ExtractLogonAceMasks(original);
+                OriginalDaclSummary = ExtractDaclSummary(original);
                 Restored = true; // No mutation until Apply, after the caller owns this lease.
             } catch {
                 CloseHandle(directory);
@@ -486,10 +524,18 @@ public static class ArubaDistributionFixtureLogon {
             }
         }
 
+        private byte[] WithLeaseAces(byte[] baseline, SecurityIdentifier sid) {
+            byte[] updated = WithFixtureAce(baseline, sid, leaseAccessMask, AceFlags.None);
+            if (grantInheritAll) {
+                updated = WithFixtureAce(updated, sid, InheritAllAccessMask, InheritOnlyAllFlags);
+            }
+            return updated;
+        }
+
         public void Apply() {
             if (directory == IntPtr.Zero) throw new ObjectDisposedException("NamespaceLease");
             if (changed || Granted) throw new InvalidOperationException("Namespace lease cannot be applied twice");
-            byte[] updated = WithFixtureAce(original, fixtureSid, leaseAccessMask);
+            byte[] updated = WithLeaseAces(original, fixtureSid);
             changed = true; // Even a failed write must attempt restoration.
             Restored = false;
             WriteNamespaceDacl(directory, updated);
@@ -502,7 +548,7 @@ public static class ArubaDistributionFixtureLogon {
             if (!Granted || directory == IntPtr.Zero) throw new InvalidOperationException("Namespace lease is not active");
             if (logonSids.Contains(sid.Value)) return;
             VerifyNamespaceDacl(directory, applied);
-            byte[] updated = WithFixtureAce(applied, sid, leaseAccessMask);
+            byte[] updated = WithLeaseAces(applied, sid);
             WriteNamespaceDacl(directory, updated);
             VerifyNamespaceDacl(directory, updated);
             applied = updated;
@@ -524,19 +570,19 @@ public static class ArubaDistributionFixtureLogon {
     }
 
     public static NamespaceLease OpenSessionRootLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "", NamespaceLease.ReadTraverseAccessMask);
+        return new NamespaceLease(fixtureSid, "", NamespaceLease.ReadTraverseAccessMask, false);
     }
 
     public static NamespaceLease OpenNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "BaseNamedObjects", NamespaceLease.AccessMask);
+        return new NamespaceLease(fixtureSid, "BaseNamedObjects", NamespaceLease.AccessMask, true);
     }
 
     public static NamespaceLease OpenAppContainerNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "AppContainerNamedObjects", NamespaceLease.AccessMask);
+        return new NamespaceLease(fixtureSid, "AppContainerNamedObjects", NamespaceLease.AccessMask, true);
     }
 
     public static NamespaceLease OpenWindowStationsNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "Windows\\WindowStations", NamespaceLease.AccessMask);
+        return new NamespaceLease(fixtureSid, "Windows\\WindowStations", NamespaceLease.AccessMask, false);
     }
 
     public sealed class DesktopLease : IDisposable {
@@ -1069,6 +1115,7 @@ public static class ArubaDistributionFixtureLogon {
                             appcontainer_namespace_access_granted=($null -ne $appContainerNamespaceLease -and $appContainerNamespaceLease.Granted);
                             appcontainer_namespace_logon_sids=@(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.GrantedLogonSids });
                             appcontainer_original_logon_ace_masks=@(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.OriginalLogonAceMasks });
+                            appcontainer_original_dacl_summary=@(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.OriginalDaclSummary });
                             original_appcontainer_namespace_dacl_restored=$appContainerNamespaceAclRestored;
                             windowstations_namespace_directory=$(if ($windowStationsNamespaceLease) { $windowStationsNamespaceLease.DirectoryName } else { $null });
                             windowstations_namespace_access_granted=($null -ne $windowStationsNamespaceLease -and $windowStationsNamespaceLease.Granted);
