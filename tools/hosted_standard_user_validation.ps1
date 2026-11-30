@@ -210,6 +210,19 @@ public static class ArubaDistributionFixtureLogon {
     [DllImport("kernelbase.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateAppContainerToken(IntPtr token, ref SecurityCapabilities capabilities, out IntPtr outToken);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateRestrictedToken(IntPtr existing, uint flags, uint disableCount, IntPtr disableSids, uint deleteCount, IntPtr deletePrivs, uint restrictCount, IntPtr restrictSids, out IntPtr newToken);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ImpersonateLoggedOnUser(IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RevertToSelf();
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("ntdll.dll", ExactSpelling = true)]
+    private static extern int RtlGetLastNtStatus();
 
     public static string ProbeHostLowBox(string user, string domain, SecureString password) {
         IntPtr pkgSid = IntPtr.Zero;
@@ -222,8 +235,8 @@ public static class ArubaDistributionFixtureLogon {
             int err1 = ok1 ? 0 : Marshal.GetLastWin32Error();
             if (out1 != IntPtr.Zero) CloseHandle(out1);
 
-            int logonErr = 0, err2 = -1;
-            bool ok2 = false;
+            int logonErr = 0, err2 = -1, errImpFix = -1, stImpFix = 0;
+            bool ok2 = false, okImpFix = false;
             IntPtr userToken = IntPtr.Zero;
             IntPtr clear = Marshal.SecureStringToGlobalAllocUnicode(password);
             try {
@@ -232,6 +245,20 @@ public static class ArubaDistributionFixtureLogon {
                     ok2 = CreateAppContainerToken(userToken, ref caps, out out2);
                     err2 = ok2 ? 0 : Marshal.GetLastWin32Error();
                     if (out2 != IntPtr.Zero) CloseHandle(out2);
+
+                    if (ImpersonateLoggedOnUser(userToken)) {
+                        try {
+                            IntPtr outImp = IntPtr.Zero;
+                            okImpFix = CreateAppContainerToken(userToken, ref caps, out outImp);
+                            errImpFix = okImpFix ? 0 : Marshal.GetLastWin32Error();
+                            stImpFix = okImpFix ? 0 : RtlGetLastNtStatus();
+                            if (outImp != IntPtr.Zero) CloseHandle(outImp);
+                        } finally {
+                            RevertToSelf();
+                        }
+                    } else {
+                        errImpFix = -Marshal.GetLastWin32Error();
+                    }
                 } else {
                     logonErr = Marshal.GetLastWin32Error();
                 }
@@ -239,7 +266,38 @@ public static class ArubaDistributionFixtureLogon {
                 Marshal.ZeroFreeGlobalAllocUnicode(clear);
                 if (userToken != IntPtr.Zero) CloseHandle(userToken);
             }
-            return String.Format(CultureInfo.InvariantCulture, "host_null={0}:{1};logon_user={2}:{3}:logonErr={4}", ok1, err1, ok2, err2, logonErr);
+
+            bool okLua = false;
+            int errLua = -1, stLua = 0;
+            IntPtr hostToken = IntPtr.Zero, luaToken = IntPtr.Zero;
+            try {
+                if (OpenProcessToken(GetCurrentProcess(), 0x000F01FF, out hostToken) &&
+                    CreateRestrictedToken(hostToken, 0x4, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out luaToken)) {
+                    if (ImpersonateLoggedOnUser(luaToken)) {
+                        try {
+                            IntPtr outLua = IntPtr.Zero;
+                            okLua = CreateAppContainerToken(luaToken, ref caps, out outLua);
+                            errLua = okLua ? 0 : Marshal.GetLastWin32Error();
+                            stLua = okLua ? 0 : RtlGetLastNtStatus();
+                            if (outLua != IntPtr.Zero) CloseHandle(outLua);
+                        } finally {
+                            RevertToSelf();
+                        }
+                    } else {
+                        errLua = -Marshal.GetLastWin32Error();
+                    }
+                } else {
+                    errLua = -Marshal.GetLastWin32Error();
+                }
+            } finally {
+                if (luaToken != IntPtr.Zero) CloseHandle(luaToken);
+                if (hostToken != IntPtr.Zero) CloseHandle(hostToken);
+            }
+
+            return String.Format(
+                CultureInfo.InvariantCulture,
+                "host_null={0}:{1};logon_user={2}:{3}:logonErr={4};imp_fixture={5}:{6}:0x{7:X8};imp_lua_host={8}:{9}:0x{10:X8}",
+                ok1, err1, ok2, err2, logonErr, okImpFix, errImpFix, unchecked((uint)stImpFix), okLua, errLua, unchecked((uint)stLua));
         } finally {
             LocalFree(pkgSid);
         }

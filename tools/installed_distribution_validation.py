@@ -1147,6 +1147,15 @@ class Windows:
         native.NtQueryDirectoryObject.restype = ctypes.c_int32
         native.RtlNtStatusToDosError.argtypes = [ctypes.c_int32]
         native.RtlNtStatusToDosError.restype = ctypes.c_uint32
+        native.RtlGetLastNtStatus.argtypes = []
+        native.RtlGetLastNtStatus.restype = ctypes.c_int32
+        native.NtCreateSymbolicLinkObject.argtypes = [
+            ctypes.POINTER(wintypes.HANDLE),
+            ctypes.c_uint32,
+            ctypes.POINTER(ObjectAttributes),
+            ctypes.POINTER(UnicodeString),
+        ]
+        native.NtCreateSymbolicLinkObject.restype = ctypes.c_int32
         native.NtCreateDirectoryObjectEx.argtypes = [
             ctypes.POINTER(wintypes.HANDLE),
             ctypes.c_uint32,
@@ -1206,7 +1215,57 @@ class Windows:
             status = native.NtOpenDirectoryObject(ctypes.byref(handle), mask, ctypes.byref(attrs))
             return status, handle
 
+        def list_safe_entries(dir_handle):
+            entries = []
+            context = wintypes.ULONG(0)
+            returned = wintypes.ULONG(0)
+            buf = ctypes.create_string_buffer(1024)
+            for idx in range(32):
+                qst = native.NtQueryDirectoryObject(
+                    dir_handle,
+                    buf,
+                    len(buf),
+                    True,
+                    idx == 0,
+                    ctypes.byref(context),
+                    ctypes.byref(returned),
+                )
+                if qst != 0:
+                    break
+                info = ObjectDirectoryInformation.from_buffer(buf)
+                if not info.name.buffer or info.name.length == 0:
+                    break
+                ename = ctypes.wstring_at(info.name.buffer, info.name.length // 2)
+                etype = (
+                    ctypes.wstring_at(info.type_name.buffer, info.type_name.length // 2)
+                    if info.type_name.buffer and info.type_name.length
+                    else ""
+                )
+                safe_name = (
+                    ename
+                    if re.fullmatch(r"[A-Za-z0-9_ .-]{1,48}", ename)
+                    and not ename.startswith("S-1-")
+                    else "redacted"
+                )
+                safe_type = etype if re.fullmatch(r"[A-Za-z0-9_]{1,32}", etype) else "other"
+                row = {"name": safe_name, "type": safe_type}
+                if safe_type == "Directory":
+                    ca = ObjectAttributes()
+                    ca.length = ctypes.sizeof(ca)
+                    ca.root_directory = dir_handle
+                    ca.object_name = ctypes.pointer(info.name)
+                    ch = wintypes.HANDLE()
+                    cst = native.NtOpenDirectoryObject(
+                        ctypes.byref(ch), 0x00020003, ctypes.byref(ca)
+                    )
+                    if ch:
+                        self.kernel.CloseHandle(ch)
+                    row["open_ntstatus_hex"] = f"0x{cst & 0xFFFFFFFF:08X}"
+                entries.append(row)
+            return entries
+
         directories = {}
+        session_entries = {}
         ac_occupancy = {
             "queried": False,
             "total": 0,
@@ -1244,6 +1303,8 @@ class Windows:
                     "winerror": int(native.RtlNtStatusToDosError(status)),
                     "opened": status == 0 and bool(handle),
                 }
+                if label in ("session_root", "session_windows") and status == 0 and handle:
+                    session_entries[label] = list_safe_entries(handle)
                 if label == "appcontainer_named_objects" and status == 0 and handle:
                     ac_occupancy["queried"] = True
                     context = wintypes.ULONG(0)
@@ -1319,9 +1380,14 @@ class Windows:
                     )
                 )
                 err = 0 if ok else int(ctypes.get_last_error())
+                ntst = 0 if ok else int(native.RtlGetLastNtStatus())
                 if out_token:
                     self.kernel.CloseHandle(out_token)
-                token_results[label] = {"ok": ok, "winerror": err}
+                token_results[label] = {
+                    "ok": ok,
+                    "winerror": err,
+                    "last_ntstatus_hex": f"0x{ntst & 0xFFFFFFFF:08X}",
+                }
 
             try_lowbox("null_token", None)
             if self.advapi.OpenProcessToken(
@@ -1347,7 +1413,7 @@ class Windows:
                     "ok": nt_st == 0,
                 }
 
-                # Create dir + RPC Control child + test NtCreateLowBoxToken capturing dir handle.
+                # Create dir + RPC Control child + symlink + test NtCreateLowBoxToken capturing dir handle.
                 ac_st, ac_h = open_dir(
                     f"\\Sessions\\{session}\\AppContainerNamedObjects", 0x0002000F
                 )
@@ -1355,6 +1421,7 @@ class Windows:
                 rpc_st, rpc_h = open_dir("\\RPC Control", 0x00020003)
                 created_dir = wintypes.HANDLE()
                 created_rpc = wintypes.HANDLE()
+                created_sym = wintypes.HANDLE()
                 try:
                     if ac_st == 0 and ac_h and bno_st == 0 and bno_h:
                         sub_name = "S-1-15-2-1-2-3-4-5-6-7"
@@ -1395,6 +1462,27 @@ class Windows:
                                 dir_create_probe["rpc_child_ntstatus_hex"] = (
                                     f"0x{rst & 0xFFFFFFFF:08X}"
                                 )
+                            sn = "Global"
+                            st_buf = ctypes.create_unicode_buffer(sn)
+                            sl = len(sn.encode("utf-16-le"))
+                            sus = UnicodeString(sl, sl + 2, ctypes.cast(st_buf, ctypes.c_void_p))
+                            soa = ObjectAttributes()
+                            soa.length = ctypes.sizeof(soa)
+                            soa.root_directory = created_dir
+                            soa.object_name = ctypes.pointer(sus)
+                            tn = "\\BaseNamedObjects"
+                            tt_buf = ctypes.create_unicode_buffer(tn)
+                            tl = len(tn.encode("utf-16-le"))
+                            tus = UnicodeString(tl, tl + 2, ctypes.cast(tt_buf, ctypes.c_void_p))
+                            sst = native.NtCreateSymbolicLinkObject(
+                                ctypes.byref(created_sym),
+                                0x000F0001,
+                                ctypes.byref(soa),
+                                ctypes.byref(tus),
+                            )
+                            dir_create_probe["global_symlink_ntstatus_hex"] = (
+                                f"0x{sst & 0xFFFFFFFF:08X}"
+                            )
                             handles_arr = (wintypes.HANDLE * 1)(created_dir)
                             nt_h_out = wintypes.HANDLE()
                             nt_h_st = native.NtCreateLowBoxToken(
@@ -1416,6 +1504,8 @@ class Windows:
                                 "ok": nt_h_st == 0,
                             }
                 finally:
+                    if created_sym:
+                        self.kernel.CloseHandle(created_sym)
                     if created_rpc:
                         self.kernel.CloseHandle(created_rpc)
                     if created_dir:
@@ -1489,6 +1579,7 @@ class Windows:
 
         return {
             "directories": directories,
+            "session_entries": session_entries,
             "appcontainer_named_objects_occupancy": ac_occupancy,
             "nt_create_dir_ex_probe": dir_create_probe,
             "create_appcontainer_token": token_results,
