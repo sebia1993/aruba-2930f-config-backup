@@ -1207,17 +1207,32 @@ class Windows:
             return status, handle
 
         directories = {}
-        ac_occupancy = {"queried": False, "total": 0, "openable": 0, "denied": 0, "other": 0}
+        ac_occupancy = {
+            "queried": False,
+            "total": 0,
+            "openable": 0,
+            "denied": 0,
+            "other": 0,
+            "prefix_s_1_15_2": 0,
+            "prefix_s_1_5_21": 0,
+            "prefix_other": 0,
+        }
         for label, path, mask in (
             ("session_root", f"\\Sessions\\{session}", 0x00020003),
             ("base_named_objects", f"\\Sessions\\{session}\\BaseNamedObjects", 0x0002000F),
+            ("bno_all_access", f"\\Sessions\\{session}\\BaseNamedObjects", 0x000F000F),
             (
                 "appcontainer_named_objects",
                 f"\\Sessions\\{session}\\AppContainerNamedObjects",
                 0x0002000F,
             ),
+            (
+                "appcontainer_all_access",
+                f"\\Sessions\\{session}\\AppContainerNamedObjects",
+                0x000F000F,
+            ),
             ("session_windows", f"\\Sessions\\{session}\\Windows", 0x00020003),
-            ("session_bnolinks", f"\\Sessions\\{session}\\BNOLINKS", 0x00020003),
+            ("bnolinks_root", "\\Sessions\\BNOLINKS", 0x00020003),
             ("bno_restricted", f"\\Sessions\\{session}\\BaseNamedObjects\\Restricted", 0x00020003),
             ("rpc_control", "\\RPC Control", 0x00020003),
             ("global_bno", "\\BaseNamedObjects", 0x00020003),
@@ -1251,6 +1266,13 @@ class Windows:
                         if not info.name.buffer or info.name.length == 0:
                             break
                         ac_occupancy["total"] += 1
+                        entry_name = ctypes.wstring_at(info.name.buffer, info.name.length // 2)
+                        if entry_name.startswith("S-1-15-2-"):
+                            ac_occupancy["prefix_s_1_15_2"] += 1
+                        elif entry_name.startswith("S-1-5-21-"):
+                            ac_occupancy["prefix_s_1_5_21"] += 1
+                        else:
+                            ac_occupancy["prefix_other"] += 1
                         child_attrs = ObjectAttributes()
                         child_attrs.length = ctypes.sizeof(child_attrs)
                         child_attrs.root_directory = handle
@@ -1273,49 +1295,12 @@ class Windows:
                 if handle:
                     self.kernel.CloseHandle(handle)
 
-        # Direct NtCreateDirectoryObjectEx probe in AppContainerNamedObjects with BNO shadow.
-        dir_create_probe = {}
-        ac_st, ac_h = open_dir(f"\\Sessions\\{session}\\AppContainerNamedObjects", 0x0002000F)
-        bno_st, bno_h = open_dir(f"\\Sessions\\{session}\\BaseNamedObjects", 0x00020003)
-        try:
-            if ac_st == 0 and ac_h and bno_st == 0 and bno_h:
-                sub_name = "S-1-15-2-1-2-3-4-5-6-7"
-                sub_text = ctypes.create_unicode_buffer(sub_name)
-                sub_len = len(sub_name.encode("utf-16-le"))
-                sub_us = UnicodeString(sub_len, sub_len + 2, ctypes.cast(sub_text, ctypes.c_void_p))
-                sub_oa = ObjectAttributes()
-                sub_oa.length = ctypes.sizeof(sub_oa)
-                sub_oa.root_directory = ac_h
-                sub_oa.object_name = ctypes.pointer(sub_us)
-                created_dir = wintypes.HANDLE()
-                cst = native.NtCreateDirectoryObjectEx(
-                    ctypes.byref(created_dir), 0x000F000F, ctypes.byref(sub_oa), bno_h, 0
-                )
-                try:
-                    dir_create_probe = {
-                        "ntstatus_hex": f"0x{cst & 0xFFFFFFFF:08X}",
-                        "winerror": int(native.RtlNtStatusToDosError(cst)),
-                        "created": cst == 0 and bool(created_dir),
-                    }
-                finally:
-                    if created_dir:
-                        self.kernel.CloseHandle(created_dir)
-            else:
-                dir_create_probe = {
-                    "ac_ntstatus_hex": f"0x{ac_st & 0xFFFFFFFF:08X}",
-                    "bno_ntstatus_hex": f"0x{bno_st & 0xFFFFFFFF:08X}",
-                }
-        finally:
-            if bno_h:
-                self.kernel.CloseHandle(bno_h)
-            if ac_h:
-                self.kernel.CloseHandle(ac_h)
-
         pkg_sid = ctypes.c_void_p()
         null_sid = ctypes.c_void_p()
         token = wintypes.HANDLE()
         restricted = wintypes.HANDLE()
         token_results = {}
+        dir_create_probe = {}
         try:
             if not self.advapi.ConvertStringSidToSidW(
                 "S-1-15-2-1-2-3-4-5-6-7", ctypes.byref(pkg_sid)
@@ -1325,12 +1310,12 @@ class Windows:
                 raise ctypes.WinError(ctypes.get_last_error())
             caps = SecurityCapabilities(pkg_sid, None, 0, 0)
 
-            def try_lowbox(label, base_token):
+            def try_lowbox(label, base_token, sid_caps=caps):
                 out_token = wintypes.HANDLE()
                 ctypes.set_last_error(0)
                 ok = bool(
                     kernelbase.CreateAppContainerToken(
-                        base_token, ctypes.byref(caps), ctypes.byref(out_token)
+                        base_token, ctypes.byref(sid_caps), ctypes.byref(out_token)
                     )
                 )
                 err = 0 if ok else int(ctypes.get_last_error())
@@ -1361,6 +1346,87 @@ class Windows:
                     "winerror": int(native.RtlNtStatusToDosError(nt_st)),
                     "ok": nt_st == 0,
                 }
+
+                # Create dir + RPC Control child + test NtCreateLowBoxToken capturing dir handle.
+                ac_st, ac_h = open_dir(
+                    f"\\Sessions\\{session}\\AppContainerNamedObjects", 0x0002000F
+                )
+                bno_st, bno_h = open_dir(f"\\Sessions\\{session}\\BaseNamedObjects", 0x00020003)
+                rpc_st, rpc_h = open_dir("\\RPC Control", 0x00020003)
+                created_dir = wintypes.HANDLE()
+                created_rpc = wintypes.HANDLE()
+                try:
+                    if ac_st == 0 and ac_h and bno_st == 0 and bno_h:
+                        sub_name = "S-1-15-2-1-2-3-4-5-6-7"
+                        sub_text = ctypes.create_unicode_buffer(sub_name)
+                        sub_len = len(sub_name.encode("utf-16-le"))
+                        sub_us = UnicodeString(
+                            sub_len, sub_len + 2, ctypes.cast(sub_text, ctypes.c_void_p)
+                        )
+                        sub_oa = ObjectAttributes()
+                        sub_oa.length = ctypes.sizeof(sub_oa)
+                        sub_oa.root_directory = ac_h
+                        sub_oa.object_name = ctypes.pointer(sub_us)
+                        cst = native.NtCreateDirectoryObjectEx(
+                            ctypes.byref(created_dir), 0x000F000F, ctypes.byref(sub_oa), bno_h, 0
+                        )
+                        dir_create_probe = {
+                            "ntstatus_hex": f"0x{cst & 0xFFFFFFFF:08X}",
+                            "winerror": int(native.RtlNtStatusToDosError(cst)),
+                            "created": cst == 0 and bool(created_dir),
+                        }
+                        if cst == 0 and created_dir:
+                            if rpc_st == 0 and rpc_h:
+                                rn = "RPC Control"
+                                rt = ctypes.create_unicode_buffer(rn)
+                                rl = len(rn.encode("utf-16-le"))
+                                rus = UnicodeString(rl, rl + 2, ctypes.cast(rt, ctypes.c_void_p))
+                                roa = ObjectAttributes()
+                                roa.length = ctypes.sizeof(roa)
+                                roa.root_directory = created_dir
+                                roa.object_name = ctypes.pointer(rus)
+                                rst = native.NtCreateDirectoryObjectEx(
+                                    ctypes.byref(created_rpc),
+                                    0x000F000F,
+                                    ctypes.byref(roa),
+                                    rpc_h,
+                                    0,
+                                )
+                                dir_create_probe["rpc_child_ntstatus_hex"] = (
+                                    f"0x{rst & 0xFFFFFFFF:08X}"
+                                )
+                            handles_arr = (wintypes.HANDLE * 1)(created_dir)
+                            nt_h_out = wintypes.HANDLE()
+                            nt_h_st = native.NtCreateLowBoxToken(
+                                ctypes.byref(nt_h_out),
+                                token,
+                                0x000F01FF,
+                                None,
+                                pkg_sid,
+                                0,
+                                None,
+                                1,
+                                handles_arr,
+                            )
+                            if nt_h_out:
+                                self.kernel.CloseHandle(nt_h_out)
+                            token_results["nt_create_lowbox_with_dir_handle"] = {
+                                "ntstatus_hex": f"0x{nt_h_st & 0xFFFFFFFF:08X}",
+                                "winerror": int(native.RtlNtStatusToDosError(nt_h_st)),
+                                "ok": nt_h_st == 0,
+                            }
+                finally:
+                    if created_rpc:
+                        self.kernel.CloseHandle(created_rpc)
+                    if created_dir:
+                        self.kernel.CloseHandle(created_dir)
+                    if rpc_h:
+                        self.kernel.CloseHandle(rpc_h)
+                    if bno_h:
+                        self.kernel.CloseHandle(bno_h)
+                    if ac_h:
+                        self.kernel.CloseHandle(ac_h)
+
                 try_lowbox("normal_primary", token)
                 restrict_one = SidAttributes(null_sid, 0)
                 if self.advapi.CreateRestrictedToken(
@@ -1382,6 +1448,35 @@ class Windows:
                     }
             else:
                 token_results["open_process_token_winerror"] = int(ctypes.get_last_error())
+
+            # Test CreateAppContainerProfile + CreateAppContainerToken, then delete profile.
+            prof_name = "Aruba2930F.DiagProbe." + uuid.uuid4().hex[:8]
+            self.userenv.CreateAppContainerProfile.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            self.userenv.CreateAppContainerProfile.restype = ctypes.c_long
+            self.userenv.DeleteAppContainerProfile.argtypes = [wintypes.LPCWSTR]
+            self.userenv.DeleteAppContainerProfile.restype = ctypes.c_long
+            prof_sid = ctypes.c_void_p()
+            hr = self.userenv.CreateAppContainerProfile(
+                prof_name, prof_name, prof_name, None, 0, ctypes.byref(prof_sid)
+            )
+            try:
+                token_results["profile_hr_hex"] = f"0x{hr & 0xFFFFFFFF:08X}"
+                if hr == 0 and prof_sid:
+                    try_lowbox(
+                        "with_profile_null_token", None, SecurityCapabilities(prof_sid, None, 0, 0)
+                    )
+            finally:
+                if prof_sid:
+                    self.kernel.LocalFree(prof_sid)
+                if hr == 0:
+                    self.userenv.DeleteAppContainerProfile(prof_name)
         finally:
             if restricted:
                 self.kernel.CloseHandle(restricted)

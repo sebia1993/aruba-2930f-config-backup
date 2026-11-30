@@ -192,6 +192,58 @@ public static class ArubaDistributionFixtureLogon {
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetUserObjectSecurity(IntPtr handle, ref uint information, byte[] descriptor);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ConvertStringSidToSidW(string stringSid, out IntPtr sid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool LogonUserW(string user, string domain, IntPtr password, uint logonType, uint logonProvider, out IntPtr token);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityCapabilities {
+        public IntPtr AppContainerSid;
+        public IntPtr Capabilities;
+        public uint CapabilityCount;
+        public uint Reserved;
+    }
+    [DllImport("kernelbase.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateAppContainerToken(IntPtr token, ref SecurityCapabilities capabilities, out IntPtr outToken);
+
+    public static string ProbeHostLowBox(string user, string domain, SecureString password) {
+        IntPtr pkgSid = IntPtr.Zero;
+        if (!ConvertStringSidToSidW("S-1-15-2-1-2-3-4-5-6-7", out pkgSid))
+            return "sid_err=" + Marshal.GetLastWin32Error();
+        try {
+            var caps = new SecurityCapabilities { AppContainerSid = pkgSid, Capabilities = IntPtr.Zero, CapabilityCount = 0, Reserved = 0 };
+            IntPtr out1 = IntPtr.Zero;
+            bool ok1 = CreateAppContainerToken(IntPtr.Zero, ref caps, out out1);
+            int err1 = ok1 ? 0 : Marshal.GetLastWin32Error();
+            if (out1 != IntPtr.Zero) CloseHandle(out1);
+
+            int logonErr = 0, err2 = -1;
+            bool ok2 = false;
+            IntPtr userToken = IntPtr.Zero;
+            IntPtr clear = Marshal.SecureStringToGlobalAllocUnicode(password);
+            try {
+                if (LogonUserW(user, domain, clear, 2, 0, out userToken)) {
+                    IntPtr out2 = IntPtr.Zero;
+                    ok2 = CreateAppContainerToken(userToken, ref caps, out out2);
+                    err2 = ok2 ? 0 : Marshal.GetLastWin32Error();
+                    if (out2 != IntPtr.Zero) CloseHandle(out2);
+                } else {
+                    logonErr = Marshal.GetLastWin32Error();
+                }
+            } finally {
+                Marshal.ZeroFreeGlobalAllocUnicode(clear);
+                if (userToken != IntPtr.Zero) CloseHandle(userToken);
+            }
+            return String.Format(CultureInfo.InvariantCulture, "host_null={0}:{1};logon_user={2}:{3}:logonErr={4}", ok1, err1, ok2, err2, logonErr);
+        } finally {
+            LocalFree(pkgSid);
+        }
+    }
 
     private static string ObjectName(IntPtr handle) {
         if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "Current GUI object unavailable");
@@ -860,6 +912,12 @@ public static class ArubaDistributionFixtureLogon {
         if ($argument.Contains('"') -or $argument.EndsWith('\')) { throw 'Unsafe fixture argument' }
     }
     $commandArguments = ($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $hostLowBoxProbe = $null
+    try {
+        $hostLowBoxProbe = [ArubaDistributionFixtureLogon]::ProbeHostLowBox($name, $env:COMPUTERNAME, $password)
+    } catch {
+        $hostLowBoxProbe = 'err:' + $_.Exception.GetType().Name
+    }
     $mainLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lifecycle')
     $childLaunches += $mainLaunch
     $exitCode = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
@@ -1166,6 +1224,7 @@ public static class ArubaDistributionFixtureLogon {
                             restricted_original_dacl_summary=@(if ($restrictedNamespaceLease) { $restrictedNamespaceLease.OriginalDaclSummary });
                             restricted_namespace_lease_error=$restrictedNamespaceLeaseError;
                             original_restricted_namespace_dacl_restored=$restrictedNamespaceAclRestored;
+                            host_lowbox_probe=$hostLowBoxProbe;
                             edge_process_stop_trace_registered=$edgeTraceRegistered;
                             edge_process_stop_trace_error=$edgeTraceError;
                             edge_process_stops=$edgeProcessStops;
