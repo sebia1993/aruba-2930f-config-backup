@@ -165,10 +165,10 @@ def test_workflows_pin_node24_actions_to_reviewed_commits() -> None:
             uses.update(step["uses"] for step in job["steps"] if "uses" in step)
 
     assert uses == {
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": 3,
-        "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97": 3,
-        "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a": 6,
-        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c": 2,
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": 4,
+        "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97": 4,
+        "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a": 7,
+        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c": 3,
     }
 
 
@@ -369,6 +369,7 @@ def test_local_web_release_uses_the_verified_main_build_only_on_explicit_request
     ]
     assert target.startswith('"$REPO" --target "$GITHUB_SHA"')
 
+
 def test_server_2022_comparison_never_replaces_the_required_gate() -> None:
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     jobs = ci["jobs"]
@@ -379,7 +380,9 @@ def test_server_2022_comparison_never_replaces_the_required_gate() -> None:
     assert comparison["runs-on"] == "windows-2022"
     assert comparison["needs"] == ["windows-distribution"]
     assert "needs.windows-distribution.result == 'failure'" in comparison["if"]
-    assert "needs.windows-distribution.outputs.comparison_available == 'success'" in comparison["if"]
+    assert (
+        "needs.windows-distribution.outputs.comparison_available == 'success'" in comparison["if"]
+    )
     assert "github.event_name == 'pull_request'" in comparison["if"]
     assert "github.event.pull_request.head.repo.full_name == github.repository" in comparison["if"]
     assert "github.head_ref == 'feature/windows-unified-launcher'" in comparison["if"]
