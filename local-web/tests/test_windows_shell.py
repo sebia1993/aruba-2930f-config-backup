@@ -230,6 +230,9 @@ class InstalledShellTests(unittest.TestCase):
         events = (
             ("serving", {}),
             ("authenticated_document", {"route": "index"}),
+            ("launch_redirect", {}),
+            ("document_body_written", {"route": "unauthenticated_index"}),
+            ("document_body_failed", {"route": "matrix"}),
             ("static_response", {"route": "presence_script", "status": 200}),
             ("bootstrap_response", {"route": "bootstrap", "status": 200}),
             ("presence_attached", {"active_browsers": 1}),
@@ -265,6 +268,8 @@ class InstalledShellTests(unittest.TestCase):
             ("serving", {"title": "private-title"}),
             ("serving", {"pid": 123}),
             ("static_response", {"route": "/static/private.js"}),
+            ("document_body_failed", {"route": "private-token"}),
+            ("document_body_written", {"url": "private-token"}),
             ("static_response", {"route": PrivateValue()}),
             ("static_response", {"status": "200"}),
             ("static_response", {"status": True}),

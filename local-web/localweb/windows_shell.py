@@ -624,6 +624,9 @@ _LIFECYCLE_EVENTS = frozenset(
     {
         "serving",
         "authenticated_document",
+        "launch_redirect",
+        "document_body_written",
+        "document_body_failed",
         "static_response",
         "bootstrap_response",
         "presence_attached",
@@ -635,7 +638,16 @@ _LIFECYCLE_EVENTS = frozenset(
 )
 _LIFECYCLE_STRINGS = {
     "route": frozenset(
-        {"index", "matrix", "script", "style", "presence_script", "bootstrap", "other"}
+        {
+            "index",
+            "matrix",
+            "unauthenticated_index",
+            "script",
+            "style",
+            "presence_script",
+            "bootstrap",
+            "other",
+        }
     ),
     "reason": frozenset({"attachment_timeout", "last_presence_closed"}),
 }

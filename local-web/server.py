@@ -262,7 +262,18 @@ class Handler(BaseHTTPRequestHandler):
             pass
         return None
 
-    def _file(self, path, download=False, **extra):
+    def _document_body(self, route, write):
+        lifecycle = getattr(self.server, "lifecycle", None)
+        try:
+            write()
+        except OSError:
+            if lifecycle is not None:
+                lifecycle("document_body_failed", route=route)
+            raise
+        if lifecycle is not None:
+            lifecycle("document_body_written", route=route)
+
+    def _file(self, path, download=False, *, document_route=None, **extra):
         if download:
             extra["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(
                 path.name, safe=""
@@ -274,7 +285,10 @@ class Handler(BaseHTTPRequestHandler):
         }.get(path.suffix, mimetypes.guess_type(path.name)[0] or "application/octet-stream")
         with path.open("rb") as stream:
             self._headers(200, typ, os.fstat(stream.fileno()).st_size, **extra)
-            shutil.copyfileobj(stream, self.wfile)
+            if document_route is None:
+                shutil.copyfileobj(stream, self.wfile)
+            else:
+                self._document_body(document_route, lambda: shutil.copyfileobj(stream, self.wfile))
 
     def do_GET(self):
         if not self._trusted_host():
@@ -298,6 +312,9 @@ class Handler(BaseHTTPRequestHandler):
                     "Set-Cookie": f"{app.cookie_name}={app.cookie}; HttpOnly; SameSite=Strict; Path=/",
                 },
             )
+            lifecycle = getattr(app, "lifecycle", None)
+            if lifecycle is not None:
+                lifecycle("launch_redirect")
             return
         session_token = self._session_token()
         extra = {}
@@ -315,24 +332,23 @@ class Handler(BaseHTTPRequestHandler):
                 destination = "앱 창" if getattr(app, "product", None) else "기본 브라우저"
                 page = f"""<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Aruba 2930F 로컬 접속</title><main style="max-width:42rem;margin:12vh auto;padding:2rem;font:1.15rem/1.8 system-ui"><h1>2930F 로컬 스위치 관리</h1><p>관리 화면을 열려면 <strong>{self._launcher()}</strong>를 실행하세요. {destination}에서 이 PC의 관리 화면이 열립니다.</p></main></html>""".encode()
                 self._headers(200, "text/html; charset=utf-8", len(page))
-                self.wfile.write(page)
+                self._document_body("unauthenticated_index", lambda: self.wfile.write(page))
                 return
             else:
                 return self._fail(403, f"{self._launcher()}로 관리 화면을 여세요.")
         try:
             if path in STATIC:
+                document_route = {"/": "index", "/matrix": "matrix"}.get(path)
                 if (
-                    path in {"/", "/matrix"}
+                    document_route is not None
                     and self.headers.get("Sec-Fetch-Mode") == "navigate"
                     and self.headers.get("Sec-Fetch-Dest") == "document"
                 ):
                     lifecycle = getattr(app, "lifecycle", None)
                     if lifecycle is not None:
-                        lifecycle(
-                            "authenticated_document", route="index" if path == "/" else "matrix"
-                        )
+                        lifecycle("authenticated_document", route=document_route)
                     app.browser_opening()
-                self._file(ROOT / "static" / STATIC[path], **extra)
+                self._file(ROOT / "static" / STATIC[path], document_route=document_route, **extra)
             elif path == "/api/bootstrap":
                 self._json(
                     dict(

@@ -275,6 +275,65 @@ class InstalledServerTests(unittest.TestCase):
             for private in ("private-launch", "never-log-this", "secret", "session=private"):
                 self.assertNotIn(private, rendered)
 
+    def test_document_body_diagnostics_preserve_file_write_and_failure(self):
+        runtime = self.server
+        handler = object.__new__(runtime.Handler)
+        handler.server = types.SimpleNamespace(lifecycle=Mock())
+        handler._headers = Mock()
+        handler.wfile = io.BytesIO()
+        path = self.root / "index.html"
+        path.write_bytes(b"<html>document</html>")
+        handler._file(path, document_route="index")
+        self.assertEqual(handler.wfile.getvalue(), path.read_bytes())
+        handler.server.lifecycle.assert_called_once_with("document_body_written", route="index")
+        handler._headers.assert_called_once_with(
+            200, "text/html; charset=utf-8", len(path.read_bytes())
+        )
+        handler.server.lifecycle.reset_mock()
+        failure = BrokenPipeError("private-token")
+        handler.wfile = Mock()
+        handler.wfile.write.side_effect = failure
+        with self.assertRaises(BrokenPipeError) as raised:
+            handler._file(path, document_route="matrix")
+        self.assertIs(raised.exception, failure)
+        handler.server.lifecycle.assert_called_once_with("document_body_failed", route="matrix")
+        handler.server.lifecycle.reset_mock()
+        handler.wfile = io.BytesIO()
+        handler._file(path)
+        self.assertEqual(handler.wfile.getvalue(), path.read_bytes())
+        handler.server.lifecycle.assert_not_called()
+        handler.server = types.SimpleNamespace()
+        handler._document_body("index", lambda: handler.wfile.write(b"ok"))
+        self.assertTrue(handler.wfile.getvalue().endswith(b"ok"))
+
+    def test_launch_and_unauthenticated_document_diagnostics(self):
+        runtime = self.server
+        handler = object.__new__(runtime.Handler)
+        handler.server = types.SimpleNamespace(
+            lifecycle=Mock(),
+            is_lan=False,
+            launch="private-launch",
+            cookie_name="session",
+            cookie="private",
+            product=self.product,
+        )
+        handler._trusted_host = Mock(return_value=True)
+        handler._session_token = Mock(return_value=None)
+        handler._headers = Mock()
+        handler.wfile = io.BytesIO()
+        handler.path = "/start/private-launch"
+        handler.do_GET()
+        handler.server.lifecycle.assert_called_once_with("launch_redirect")
+        self.assertEqual(handler._headers.call_args.args[0], 303)
+        handler.server.lifecycle.reset_mock()
+        handler.path = "/"
+        handler.do_GET()
+        self.assertEqual(handler._headers.call_args.args[0], 200)
+        self.assertIn(b"Aruba2930F.exe", handler.wfile.getvalue())
+        handler.server.lifecycle.assert_called_once_with(
+            "document_body_written", route="unauthenticated_index"
+        )
+
     def test_duplicate_ack_follows_successful_existing_window_activation(self):
         runtime = self.server
         events = []
