@@ -102,6 +102,32 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  windows-distribution:
+    name: Windows single EXE installation and lifecycle
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python 3.14 x64
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: local-web/requirements-runtime.txt
+      - name: Install local web test dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --no-input -r local-web/requirements-runtime.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Local web dependency installation failed.' }
+
       - name: Test local web
         working-directory: local-web
         shell: pwsh
@@ -157,7 +183,56 @@ jobs:
             throw 'Packaged local web identity or health check failed.'
           }
 
-      - name: Upload local web release inputs after Windows smoke test
+      - name: Prepare pinned Inno Setup compiler
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ine 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+            throw 'Pinned Inno Setup installer digest mismatch.'
+          }
+          $compilerRoot = Join-Path $env:RUNNER_TEMP 'inno-6.7.4'
+          if (Test-Path -LiteralPath $compilerRoot) { throw 'Compiler staging directory must be new.' }
+          $process = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', ('/DIR="{0}"' -f $compilerRoot) -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'Inno Setup build tool installation failed.' }
+
+      - name: Build public EXE and version transition fixtures
+        shell: pwsh
+        run: |
+          $release = Join-Path $env:RUNNER_TEMP 'local-web-release'
+          $zip = @(Get-ChildItem -LiteralPath $release -Filter '*.zip' -File)
+          if ($zip.Count -ne 1) { throw 'Expected exactly one verified source ZIP.' }
+          $current = Join-Path $env:RUNNER_TEMP 'unified-current'
+          $compiler = Join-Path $env:RUNNER_TEMP 'inno-6.7.4/ISCC.exe'
+          ./tools/build-installer.ps1 -PortableZip $zip[0].FullName -OutputDirectory $current -Compiler $compiler
+          $metadata = Get-Content -LiteralPath (Join-Path $current 'distribution-info.json') -Raw | ConvertFrom-Json
+          $version = [version]$metadata.version
+          if ($version.Minor -lt 1) { throw 'Choose an explicit preceding fixture version for this release.' }
+          $previousVersion = "$($version.Major).$($version.Minor - 1).0"
+          $nextVersion = "$($version.Major).$($version.Minor + 1).0"
+          ./tools/build-installer.ps1 -PortableZip $zip[0].FullName -OutputDirectory (Join-Path $env:RUNNER_TEMP 'unified-previous') -FixtureVersion $previousVersion -Compiler $compiler
+          ./tools/build-installer.ps1 -PortableZip $zip[0].FullName -OutputDirectory (Join-Path $env:RUNNER_TEMP 'unified-newer') -FixtureVersion $nextVersion -Compiler $compiler
+          Copy-Item -Path (Join-Path $current '*') -Destination $release
+
+      - name: Validate final EXE using a disposable standard user
+        shell: pwsh
+        run: |
+          ./tools/hosted_standard_user_validation.ps1 `
+            -Installer (Join-Path $env:RUNNER_TEMP 'unified-current/Aruba2930F.exe') `
+            -Previous (Join-Path $env:RUNNER_TEMP 'unified-previous/Aruba2930F.exe') `
+            -Newer (Join-Path $env:RUNNER_TEMP 'unified-newer/Aruba2930F.exe') `
+            -Output (Join-Path $env:RUNNER_TEMP 'local-web-release/windows-distribution-evidence.json')
+
+      - name: Retain build and lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: Aruba2930F-windows-distribution-ci
+          path: ${{ runner.temp }}/local-web-release/*
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload verified release inputs
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, '[web-release] ')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -167,12 +242,12 @@ jobs:
           retention-days: 1
 
   publish-local-web:
-    name: Publish requested Windows local web ZIP
+    name: Publish verified Windows single EXE and compatibility ZIP
     if: >-
       github.repository == 'sebia1993/aruba-2930f-config-backup' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       startsWith(github.event.head_commit.message, '[web-release] ')
-    needs: windows-validate-and-package
+    needs: [windows-validate-and-package, windows-distribution]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -182,7 +257,7 @@ jobs:
         with:
           name: verified-local-web-release
           path: package
-      - name: Publish the checked ZIP at the verified main commit
+      - name: Publish checked EXE at the verified main commit
         working-directory: package
         env:
           GH_TOKEN: ${{ github.token }}
@@ -193,7 +268,7 @@ jobs:
           shopt -s nullglob
           entries=(*)
           zips=(Aruba2930F_Local_Web_v*_Windows_x64.zip)
-          [[ ${#entries[@]} == 2 && ${#zips[@]} == 1 ]]
+          [[ ${#entries[@]} == 6 && ${#zips[@]} == 1 ]]
           zip=${zips[0]}
           [[ "$zip" =~ ^Aruba2930F_Local_Web_v([0-9]+\.[0-9]+\.[0-9]+)_Windows_x64\.zip$ ]]
           version=${BASH_REMATCH[1]}
@@ -202,6 +277,13 @@ jobs:
           filename=${filename%$'\r'}
           [[ "$checksum" =~ ^[a-fA-F0-9]{64}$ && "$filename" == "$zip" ]]
           echo "$checksum  $zip" | sha256sum --check --strict -
+          exe=Aruba2930F.exe
+          [[ -f "$exe" && -f "$exe.sha256" && -f distribution-info.json && -f windows-distribution-evidence.json ]]
+          sha256sum --check --strict "$exe.sha256"
+          actual_exe_hash=$(sha256sum "$exe" | cut -d ' ' -f 1)
+          jq -e --arg sha "$GITHUB_SHA" --arg version "$version" --arg hash "$actual_exe_hash" \
+            '.sourceCommit == $sha and .version == $version and .fixtureBuild == false and .sha256 == $hash' distribution-info.json
+          jq -e --arg hash "$actual_exe_hash" '.ok == true and .installer_sha256 == $hash' windows-distribution-evidence.json
           tag="web-v$version"
           [[ "$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]
           existing=$(gh api "repos/$REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
@@ -211,8 +293,10 @@ jobs:
           fi
           subject=$(gh api "repos/$REPO/commits/$GITHUB_SHA" --jq '.commit.message | split("\n")[0]')
           summary=${subject#*] }
-          gh release create "$tag" "$zip" "$sidecar" --repo "$REPO" --target "$GITHUB_SHA" \
+          gh release create "$tag" "$exe" "$exe.sha256" "$zip" "$sidecar" distribution-info.json windows-distribution-evidence.json --repo "$REPO" --target "$GITHUB_SHA" \
             --title "Aruba 2930F 로컬 웹 v$version" \
             --notes "$summary
 
-          Windows x64용 ZIP을 압축 해제한 뒤 Start-Local-Web.cmd를 실행하세요. 함께 게시된 SHA-256 파일로 다운로드를 검증할 수 있습니다."
+          Windows 11 x64에서는 Aruba2930F.exe 하나를 내려받아 실행하세요. 처음에는 현재 사용자 계정에 설치하고 실행하며, 같은 버전이나 더 높은 버전이 설치되어 있으면 바로 실행합니다. 기존 데이터는 유지됩니다. ZIP은 기존 포터블 사용자용 호환 배포입니다. SHA-256과 자동 설치 검증 기록을 함께 제공합니다.
+
+          자동 검증은 Windows Server 2025의 일회용 표준 사용자 계정에서 수행했습니다. 실제 Windows 11 PC의 보안 정책·창 전경 복원·기존 운영 데이터 및 사내 장비 검증은 사용자 확인 항목입니다. 이전/다음 버전 시험 EXE는 현재 소스의 버전 전환 fixture이며 과거 릴리스 전체 검증을 뜻하지 않습니다."

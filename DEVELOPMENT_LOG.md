@@ -1,5 +1,65 @@
 # 개발 기록
 
+## 2026-11-30 12:00 KST · WIN-DIST-001 단일 EXE 설치·실행 통합 후보
+
+대상은 현재 주 배포인 로컬 웹 **1.35.0**이다. 기준 main은
+`9cff97524d20f171becebc0ee4381931bf204893`, 작업 브랜치는
+`feature/windows-unified-launcher`다. 제품·경로·런타임 조사와
+[설치 정책 및 요구사항/품질 게이트](docs/WINDOWS_DISTRIBUTION.md)를 기준으로
+구현했다. 실제 후보 SHA, PR/CI 링크와 이후 결과는 해당 PR 본문을 갱신하여
+관리한다. 기록만의 추가 커밋으로 빌드를 반복하지 않는다.
+
+### 변경과 검토
+
+- `Aruba2930F.exe` 안에 설치 파일과 기존 오프라인 Python 배포를 포함하고,
+  설치된 `Aruba2930F.App.exe`가 로컬 웹 서버를 시작한다.
+- JSON 제품 설정, 사용자별 프로그램/데이터 경로 분리, 숫자 버전 비교,
+  전체 manifest, 중단 표식, 복구 및 자동 다운그레이드 방지를 추가했다.
+- 데이터 잠금·앱 수명 mutex·설치/제거 mutex를 연계하고, 해당 제품의 Edge
+  프로필과 실제 소유 창을 확인하여 기존 창을 복원한다. 서비스는 추가하지 않는다.
+- 독립 리뷰에서 발견한 제거 후 잔여 폴더, 손상 EXE/제거 로그 복구, 직접 제거와
+  실행의 경합, 중단 설치의 바로가기 실행, 상대 데이터 경로, 진단 결과 전달,
+  표준 사용자 GUI 권한을 보완했다. 제거 기록은 전체 폴더 소유권과 함께 재생성하고
+  이전 파일은 데이터 폴더의 복구 보관소에 `.bak`로 남긴다.
+- Actions는 기존 desktop 검증을 유지하면서 웹/최종 EXE 검증을 병렬 작업으로
+  연결한다. 일회용 비관리자 계정·원래 GUI ACL 복원·정확한 EXE 해시를 검사한다.
+  이전/다음 버전 파일은 현재 소스의 패키징 전환 fixture로 명시한다.
+- 사용자가 공통 개발 지침 v2.7을 적용하여 최종 검증된 릴리스와 완료 안내까지
+  요청했다. 필수 검증·기존 병합 보호 정책·게시 파일 다운로드 확인 후 진행한다.
+  개인 수신자 정보는 공개 저장소에 기록하지 않는다.
+
+### 이 체크포인트에서 실제 수행한 검증
+
+환경: Linux x64, CPython 3.14.10. Windows 네이티브 빌드와 최종 EXE 실행은
+이 환경에서 수행할 수 없어 CI 제출 후 해당 후보의 실제 결과를 확인한다.
+
+| 검증 | 실제 결과 |
+|---|---|
+| 변경 전 desktop 기준선 `QT_QPA_PLATFORM=offscreen python -m pytest --ignore=tests/test_windows_product.py -q` | 1,240 통과, 1 건너뜀(PowerShell 부재). 최종 후보 결과와 구분 |
+| `python -m pytest tests/test_windows_product.py -q` | 18 통과; 제품 생성, 버전/경로, 파일 해시, 재생성 제거 로그의 폴더 소유권, 창 제목 |
+| `PYTHONPATH=core:local-web python -m unittest local-web/tests/test_windows_shell.py local-web/tests/test_windows_server.py` | 20 통과; Windows API 경계를 모의한 검사 |
+| 웹 전체 `unittest discover` | 353 실행: 351 통과, 2 Windows 전용 건너뜀. Linux에서 `msvcrt`, `os.startfile`, `CREATE_NO_WINDOW`와 Windows 환경 경로를 시험 프로세스에만 대체. 네이티브 잠금·GUI 검증은 아님 |
+| `node --test local-web/tests/test_power_matrix.cjs local-web/tests/test_manual_queue_ui.cjs` | 19 통과 |
+| `ruff check .`, `ruff format --check .`, `mypy src`, `pip check` | 통과; Mypy 37개 소스 파일 |
+| `tools/check_version.py`, `tools/check_no_secrets.py`, `git diff --check` | 통과; desktop 0.11.0 고정 유지 |
+| C# 정책 컴파일·실행, Inno 빌드, 실제 최종 EXE 설치·업데이트·제거 | 아직 미실행. Windows CI의 필수 게이트 |
+
+기준선 웹 검사를 Linux에서 그대로 실행했을 때 Windows 전용 모듈/환경으로 5개
+오류가 발생했다. 시험 어댑터를 적용한 후 공통 코드 검사를 완료했으며 제품 코드나
+Windows CI의 검증을 삭제하거나 건너뛰도록 변경하지 않았다.
+
+### 남은 작업과 재개 지점
+
+현재 릴리스 가능 판정은 **보류: 최종 EXE 네이티브 검증 대기**다. 전체 Q01–Q12
+통과율은 정확한 후보의 Windows CI 결과가 나온 뒤 산정하며, 구현 코드 존재만으로
+검증 통과를 부여하지 않는다. 다음 작업은 현재 main/PR 상태 재확인, 후보 제출,
+두 필수 Windows 작업 완료와 로그/receipt 확인이다. 실패하면 원인을 묶어 수정하고
+새 후보로 재검증한다. 같은 후보의 실행 중 CI와 병렬로 변경하지 않는다.
+
+실제 Windows 11 PC, 사내 보안/Edge 정책, 기존 운영 데이터, 실제 장비 동작과
+장시간 운전은 사용자 확인 대상으로 남긴다. 공식 릴리스 게시와 완료 안내는 아직
+수행하지 않았다. 이후 상태는 PR의 정확한 SHA·Actions·Release 증거로 이어서 기록한다.
+
 ## 2026-11-27 · 로컬 웹 Ping 테스트 개발
 
 일반 Ping에서 원래 조합을 보존하는 재실행과 Excel 내보내기를 연결했다. 장시간 측정은 스위치별 명령과 전송량을 제한하고 SQLite에 시도와 결과를 기록한다. 장애 이력은 확인된 손실, 미측정 구간, 복구 관측을 구분하며, NMS 파일과 경로 진단을 같은 시각 기준으로 비교할 수 있다.

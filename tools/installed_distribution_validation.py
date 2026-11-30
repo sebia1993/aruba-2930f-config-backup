@@ -1,0 +1,1182 @@
+"""Exercise actual public Windows EXEs in a disposable standard-user profile.
+
+This is a packaging transition fixture, not historical release qualification.
+It never calls a device API, kills an application, or removes application data.
+The PowerShell companion creates the isolated account and collects this receipt.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import platform
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from ctypes import wintypes
+from datetime import UTC, datetime
+from http.cookiejar import CookieJar
+from pathlib import Path, PurePosixPath
+from urllib.error import URLError
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def version_tuple(value: str) -> tuple[int, int, int]:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value):
+        raise RuntimeError("Expected a three-component numeric product version")
+    return tuple(map(int, value.split(".")))
+
+
+def wait_for(description, probe, timeout=45):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = probe()
+        if value:
+            return value
+        time.sleep(0.2)
+    raise TimeoutError(description)
+
+
+def atomic_json(path: Path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_suffix(path.suffix + ".tmp")
+    pending.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    pending.replace(path)
+
+
+def powershell(script: str):
+    import base64
+
+    executable = Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    result = subprocess.run(
+        [str(executable), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode:
+        # Do not copy commands or browser launch tokens into the evidence.
+        raise RuntimeError("Windows read-only process/shortcut inspection failed")
+    return json.loads(result.stdout.lstrip("\ufeff").strip())
+
+
+class Windows:
+    def __init__(self):
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+        self.userenv = ctypes.WinDLL("userenv", use_last_error=True)
+        self.shell = ctypes.WinDLL("shell32", use_last_error=True)
+        self.user = ctypes.WinDLL("user32", use_last_error=True)
+        self.kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        self.kernel.GetCurrentThreadId.restype = wintypes.DWORD
+        self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel.LocalFree.argtypes = [ctypes.c_void_p]
+        self.kernel.LocalFree.restype = ctypes.c_void_p
+        self.kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.kernel.OpenProcess.restype = wintypes.HANDLE
+        self.kernel.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        self.kernel.OpenMutexW.restype = wintypes.HANDLE
+        self.kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self.kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        self.kernel.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        self.advapi.OpenProcessToken.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        self.advapi.GetTokenInformation.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        self.advapi.GetUserNameW.argtypes = [wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        self.advapi.ConvertSidToStringSidW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.LPWSTR),
+        ]
+        self.userenv.GetUserProfileDirectoryW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        self.shell.SHGetFolderPathW.argtypes = [
+            wintypes.HWND,
+            ctypes.c_int,
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+        ]
+        self.shell.SHGetFolderPathW.restype = ctypes.c_long
+        self.shell.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+        self.shell.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+        self.user.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        self.user.GetProcessWindowStation.restype = wintypes.HANDLE
+        self.user.GetThreadDesktop.argtypes = [wintypes.DWORD]
+        self.user.GetThreadDesktop.restype = wintypes.HANDLE
+        self.user.GetUserObjectInformationW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        self.user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
+        self.user.GetDlgItem.restype = wintypes.HWND
+        self.user.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        self.user.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        self.user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        self.user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        self.user.IsWindowVisible.argtypes = [wintypes.HWND]
+        self.user.IsIconic.argtypes = [wintypes.HWND]
+        self.user.IsWindow.argtypes = [wintypes.HWND]
+        self.user.PostMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        self.callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        self.user.EnumWindows.argtypes = [self.callback_type, wintypes.LPARAM]
+        self._profiles = {}
+        self.application_title = None
+
+    def desktop_identity(self, expected):
+        def object_name(handle):
+            needed = wintypes.DWORD()
+            self.user.GetUserObjectInformationW(handle, 2, None, 0, ctypes.byref(needed))
+            if not 2 <= needed.value <= 65536:
+                raise RuntimeError("Windows GUI object name is unavailable")
+            value = ctypes.create_string_buffer(needed.value)
+            if not self.user.GetUserObjectInformationW(
+                handle, 2, value, len(value), ctypes.byref(needed)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return ctypes.wstring_at(ctypes.addressof(value))
+
+        station = self.user.GetProcessWindowStation()
+        desktop = self.user.GetThreadDesktop(self.kernel.GetCurrentThreadId())
+        actual = object_name(station) + "\\" + object_name(desktop)
+        if actual.casefold() != expected.casefold():
+            raise RuntimeError("Secondary-logon process is not on the explicitly granted desktop")
+        flags = (wintypes.DWORD * 3)()  # USEROBJECTFLAGS: BOOL, BOOL, DWORD.
+        needed = wintypes.DWORD()
+        if not self.user.GetUserObjectInformationW(
+            station, 1, flags, ctypes.sizeof(flags), ctypes.byref(needed)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return {
+            "desktop": actual,
+            "expected_desktop_matches": True,
+            "window_station_visible": bool(flags[2] & 1),
+        }
+
+    def folder(self, identifier):
+        value = ctypes.create_unicode_buffer(32768)
+        result = self.shell.SHGetFolderPathW(None, identifier | 0x8000, None, 0, value)
+        if result < 0:
+            # Fresh secondary-logon profiles can need explicit known-folder
+            # initialization before the legacy shell-folder call succeeds.
+            import uuid
+
+            identifiers = {
+                0x1C: "F1B32785-6FBA-4FCF-9D55-7B8E7F157091",
+                0x1A: "3EB685DB-65F9-4CF6-A03A-E3EF65729F3D",
+                0x02: "A77F5D77-2E2B-44C3-A6A2-ABA601054A51",
+            }
+            guid = ctypes.create_string_buffer(uuid.UUID(identifiers[identifier]).bytes_le)
+            known = wintypes.LPWSTR()
+            self.shell.SHGetKnownFolderPath.argtypes = [
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.LPWSTR),
+            ]
+            self.shell.SHGetKnownFolderPath.restype = ctypes.c_long
+            status = self.shell.SHGetKnownFolderPath(
+                guid, 0x8000 | 0x0800, None, ctypes.byref(known)
+            )
+            try:
+                if status < 0 or not known.value:
+                    raise RuntimeError(
+                        f"Cannot initialize shell folder {identifier:#x}: {status:#x}"
+                    )
+                return Path(known.value).resolve(strict=True)
+            finally:
+                if known:
+                    ole = ctypes.WinDLL("ole32")
+                    ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+                    ole.CoTaskMemFree(known)
+        return Path(value.value).resolve(strict=True)
+
+    def identity(self, expected_user):
+        size = wintypes.DWORD(257)
+        name = ctypes.create_unicode_buffer(size.value)
+        if not self.advapi.GetUserNameW(name, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if name.value.casefold() != expected_user.casefold() or not re.fullmatch(
+            r"A2930Fixture[0-9a-f]{8}", name.value
+        ):
+            raise RuntimeError("This trial requires the newly created disposable fixture account")
+        token = wintypes.HANDLE()
+        if not self.advapi.OpenProcessToken(
+            self.kernel.GetCurrentProcess(), 8, ctypes.byref(token)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            returned = wintypes.DWORD()
+            elevated = wintypes.DWORD()
+            if not self.advapi.GetTokenInformation(
+                token, 20, ctypes.byref(elevated), ctypes.sizeof(elevated), ctypes.byref(returned)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if elevated.value or self.shell.IsUserAnAdmin():
+                raise RuntimeError(
+                    "Lifecycle trial must run with an unelevated standard-user token"
+                )
+            profile_value = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(profile_value))
+            if not self.userenv.GetUserProfileDirectoryW(token, profile_value, ctypes.byref(size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            profile = Path(profile_value.value).resolve(strict=True)
+            sid_size = wintypes.DWORD()
+            self.advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(sid_size))
+            sid_data = ctypes.create_string_buffer(sid_size.value)
+            if not self.advapi.GetTokenInformation(
+                token, 1, sid_data, sid_size, ctypes.byref(sid_size)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            sid = wintypes.LPWSTR()
+            sid_pointer = ctypes.cast(sid_data, ctypes.POINTER(ctypes.c_void_p))[0]
+            if not self.advapi.ConvertSidToStringSidW(sid_pointer, ctypes.byref(sid)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                sid_text = sid.value
+            finally:
+                self.kernel.LocalFree(sid)
+        finally:
+            self.kernel.CloseHandle(token)
+        folders = {
+            "LOCALAPPDATA": self.folder(0x1C),
+            "APPDATA": self.folder(0x1A),
+            "USERPROFILE": profile,
+        }
+        for variable, folder in folders.items():
+            supplied = os.environ.get(variable)
+            if not supplied or not folder.samefile(supplied) or not folder.is_relative_to(profile):
+                raise RuntimeError(
+                    "Process environment does not match the real token profile: " + variable
+                )
+        programs = self.folder(0x02)
+        if not programs.is_relative_to(profile):
+            raise RuntimeError("Start menu is outside the fixture user's profile")
+        return (
+            {
+                "username": name.value,
+                "sid": sid_text,
+                "token_elevated": False,
+                "profile_matches_token": True,
+                "shell_folders_match_environment": True,
+                "profile": str(profile),
+            },
+            folders["LOCALAPPDATA"],
+            programs,
+        )
+
+    def file_version(self, path):
+        version = ctypes.WinDLL("version", use_last_error=True)
+        version.GetFileVersionInfoSizeW.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        version.GetFileVersionInfoW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        version.VerQueryValueW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.UINT),
+        ]
+        ignored = wintypes.DWORD()
+        length = version.GetFileVersionInfoSizeW(str(path), ctypes.byref(ignored))
+        if not length:
+            raise RuntimeError("Public EXE has no file-version resource")
+        data = ctypes.create_string_buffer(length)
+        if not version.GetFileVersionInfoW(str(path), 0, length, data):
+            raise ctypes.WinError(ctypes.get_last_error())
+        fixed = ctypes.c_void_p()
+        size = wintypes.UINT()
+        if (
+            not version.VerQueryValueW(data, "\\", ctypes.byref(fixed), ctypes.byref(size))
+            or size.value < 52
+        ):
+            raise RuntimeError("Invalid public EXE file-version resource")
+        values = ctypes.cast(fixed, ctypes.POINTER(wintypes.DWORD))
+        if values[0] != 0xFEEF04BD or (values[3] & 65535) != 0:
+            raise RuntimeError("Unexpected public EXE version format")
+        return f"{values[2] >> 16}.{values[2] & 65535}.{values[3] >> 16}"
+
+    def image(self, pid):
+        process = self.kernel.OpenProcess(0x1000, False, pid)
+        if not process:
+            return None
+        try:
+            size = wintypes.DWORD(32768)
+            value = ctypes.create_unicode_buffer(size.value)
+            if not self.kernel.QueryFullProcessImageNameW(process, 0, value, ctypes.byref(size)):
+                return None
+            return Path(value.value).resolve(strict=True)
+        finally:
+            self.kernel.CloseHandle(process)
+
+    def wait_process(self, pid):
+        process = self.kernel.OpenProcess(0x00100000, False, pid)
+        if not process:
+            if ctypes.get_last_error() != 87:  # ERROR_INVALID_PARAMETER: PID already exited.
+                raise ctypes.WinError(ctypes.get_last_error())
+            return
+        try:
+            if self.kernel.WaitForSingleObject(process, 20000) != 0:
+                raise TimeoutError("Application server did not exit after authenticated shutdown")
+        finally:
+            self.kernel.CloseHandle(process)
+
+    def mutex_exists(self, name):
+        handle = self.kernel.OpenMutexW(0x00100000, False, name)
+        if handle:
+            self.kernel.CloseHandle(handle)
+            return True
+        if ctypes.get_last_error() == 2:
+            return False
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def profile_for_process(self, pid, ancestors=()):
+        if pid in ancestors or len(ancestors) > 8:
+            return None
+        if pid in self._profiles:
+            return self._profiles[pid]
+        result = powershell(
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+            f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}'; "
+            "@{ commandLine = $p.CommandLine; parent = $p.ParentProcessId } | ConvertTo-Json -Compress"
+        )
+        command = result.get("commandLine")
+        profile = None
+        if command:
+            count = ctypes.c_int()
+            parsed = self.shell.CommandLineToArgvW(command, ctypes.byref(count))
+            if parsed:
+                try:
+                    args = [parsed[index] for index in range(count.value)]
+                    for index, arg in enumerate(args):
+                        if arg.startswith("--user-data-dir="):
+                            profile = Path(arg.split("=", 1)[1]).resolve()
+                        elif arg == "--user-data-dir" and index + 1 < len(args):
+                            profile = Path(args[index + 1]).resolve()
+                finally:
+                    self.kernel.LocalFree(parsed)
+        if profile is None and result.get("parent"):
+            parent = int(result["parent"])
+            image = self.image(parent)
+            if image and image.name.casefold() == "msedge.exe":
+                profile = self.profile_for_process(parent, (*ancestors, pid))
+        if profile is not None:
+            self._profiles[pid] = profile
+        return profile
+
+    def windows(self, expected_profile):
+        candidates = []
+
+        @self.callback_type
+        def collect(hwnd, unused):
+            if self.user.IsWindowVisible(hwnd):
+                title = ctypes.create_unicode_buffer(self.user.GetWindowTextLengthW(hwnd) + 1)
+                kind = ctypes.create_unicode_buffer(256)
+                self.user.GetWindowTextW(hwnd, title, len(title))
+                self.user.GetClassNameW(hwnd, kind, len(kind))
+                if kind.value != "Chrome_WidgetWin_1" or title.value not in {
+                    self.application_title,
+                    self.application_title + " - Microsoft Edge",
+                }:
+                    return True
+                pid = wintypes.DWORD()
+                self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                candidates.append((int(hwnd), pid.value))
+            return True
+
+        if not self.user.EnumWindows(collect, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        result = []
+        for hwnd, pid in candidates:
+            image = self.image(pid)
+            if (
+                image
+                and image.name.casefold() == "msedge.exe"
+                and self.profile_for_process(pid) == expected_profile
+            ):
+                # Match the actual dedicated profile, never an unrelated page title.
+                result.append(hwnd)
+        return result
+
+    def application_dialog(self, executable, title):
+        candidates = []
+
+        @self.callback_type
+        def collect(hwnd, unused):
+            if not self.user.IsWindowVisible(hwnd):
+                return True
+            kind = ctypes.create_unicode_buffer(256)
+            text = ctypes.create_unicode_buffer(self.user.GetWindowTextLengthW(hwnd) + 1)
+            self.user.GetClassNameW(hwnd, kind, len(kind))
+            self.user.GetWindowTextW(hwnd, text, len(text))
+            if kind.value == "#32770" and text.value == title:
+                pid = wintypes.DWORD()
+                self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                candidates.append((int(hwnd), pid.value))
+            return True
+
+        if not self.user.EnumWindows(collect, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        owned = [(hwnd, pid) for hwnd, pid in candidates if self.image(pid) == executable]
+        if len(owned) > 1:
+            raise RuntimeError("More than one installed-application guard dialog appeared")
+        return owned[0] if owned else None
+
+    def dismiss_application_dialog(self, dialog):
+        hwnd, pid = dialog
+        process = self.kernel.OpenProcess(0x00101000, False, pid)
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            button = self.user.GetDlgItem(hwnd, 1)  # The native guard MessageBox's IDOK.
+            if not button or not self.user.PostMessageW(hwnd, 0x0111, 1, button):
+                raise RuntimeError(
+                    "Could not acknowledge the installed application's own guard dialog"
+                )
+            if self.kernel.WaitForSingleObject(process, 20000) != 0:
+                raise TimeoutError(
+                    "Guarded application did not exit after its error dialog was acknowledged"
+                )
+            code = wintypes.DWORD()
+            if not self.kernel.GetExitCodeProcess(process, ctypes.byref(code)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return code.value
+        finally:
+            self.kernel.CloseHandle(process)
+
+
+class Trial:
+    def __init__(self, args):
+        self.args = args
+        self.record = {
+            "ok": False,
+            "passed": False,
+            "scope": "actual final EXE packaging lifecycle",
+            "fixture_kind": "synthetic version transitions; not historical release binaries",
+            "started_utc": datetime.now(UTC).isoformat(),
+            "checks": {},
+            "executions": [],
+        }
+        self.phase = "preflight"
+        self.win = None
+        self.ready_for_cleanup = False
+        self.sentinels = None
+        self.children = []
+
+    def progress(self, phase):
+        self.phase = phase
+        self.record["phase"] = phase
+        atomic_json(self.args.output, self.record)
+        print("Windows distribution validation: " + phase, flush=True)
+
+    def passed(self, name, **details):
+        self.record["checks"][name] = {"passed": True, **details}
+        atomic_json(self.args.output, self.record)
+
+    def invoke(self, executable, *args, expected=0, timeout=150):
+        event = {
+            "phase": self.phase,
+            "executable": executable.name,
+            "sha256": digest(executable),
+            "artifact_bytes": executable.stat().st_size,
+            "arguments": list(args),
+            "expected_exit_code": expected,
+            "started_utc": datetime.now(UTC).isoformat(),
+        }
+        started = time.monotonic()
+        try:
+            process = subprocess.Popen([str(executable), *args], cwd=str(executable.parent))
+            self.children.append(process)
+            try:
+                actual = process.wait(timeout=timeout)
+                event["exit_code"] = actual
+            except subprocess.TimeoutExpired as exc:
+                # Do not kill an installer or the running application to make a test pass.
+                event["timed_out"] = True
+                raise TimeoutError(
+                    "Lifecycle EXE did not finish; fixture process remains " + str(process.pid)
+                ) from exc
+        finally:
+            event["elapsed_seconds"] = round(time.monotonic() - started, 6)
+            self.record["executions"].append(event)
+            atomic_json(self.args.output, self.record)
+        if actual != expected:
+            raise RuntimeError(f"Lifecycle EXE exit code was {actual}; expected {expected}")
+        return actual
+
+    def registration(self):
+        import winreg
+
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                self.registry_key,
+                0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            ) as key:
+                return {
+                    name: winreg.QueryValueEx(key, name)[0]
+                    for name in ("InstallLocation", "DisplayVersion", "UninstallString")
+                }
+        except FileNotFoundError:
+            return None
+
+    def registered_uninstaller(self):
+        registered = self.registration()
+        if not registered or not self.install.samefile(registered["InstallLocation"]):
+            raise RuntimeError("Cannot verify the registered uninstaller's installation directory")
+        command = registered["UninstallString"]
+        if not isinstance(command, str):
+            raise RuntimeError("Invalid registered uninstaller command")
+        count = ctypes.c_int()
+        parsed = self.win.shell.CommandLineToArgvW(command, ctypes.byref(count))
+        if not parsed:
+            raise RuntimeError("Cannot parse the registered uninstaller command")
+        try:
+            if count.value != 1:
+                raise RuntimeError("Registered uninstaller command contains unexpected arguments")
+            path = Path(parsed[0]).resolve(strict=True)
+        finally:
+            self.win.kernel.LocalFree(parsed)
+        if not path.parent.samefile(self.install) or not re.fullmatch(
+            r"unins[0-9]{3}\.exe", path.name, re.IGNORECASE
+        ):
+            raise RuntimeError("Registered uninstaller escapes the fixture installation")
+        return path
+
+    def manifest(self):
+        value = json.loads((self.install / "install-manifest.json").read_text(encoding="utf-8-sig"))
+        if value.get("productId") != self.product["productId"] or not isinstance(
+            value.get("files"), list
+        ):
+            raise RuntimeError("Unexpected installed payload inventory")
+        return value
+
+    def inventory(self):
+        files = {}
+        for entry in self.manifest()["files"]:
+            relative = PurePosixPath(entry["path"].replace("\\", "/"))
+            if relative.is_absolute() or ".." in relative.parts or ":" in str(relative):
+                raise RuntimeError("Unsafe payload inventory path")
+            path = self.install.joinpath(*relative.parts)
+            if not path.resolve().is_relative_to(self.install):
+                raise RuntimeError("Payload inventory escapes the fixture installation")
+            if not re.fullmatch(r"[a-fA-F0-9]{64}", entry["sha256"]):
+                raise RuntimeError("Invalid inventory digest")
+            files[str(relative)] = (path, entry["sha256"].lower())
+        if self.product["applicationExe"] not in files or "product.json" not in files:
+            raise RuntimeError("Application or product metadata is absent from inventory")
+        return files
+
+    def fingerprint(self):
+        files = {key: value[0] for key, value in self.inventory().items()}
+        for name in ("VERSION.txt", "install-manifest.json", "product.json", "INSTALLING.txt"):
+            files[name] = self.install / name
+        result = {}
+        for name, path in files.items():
+            result[name] = (
+                (path.stat().st_mtime_ns, path.stat().st_size, digest(path))
+                if path.is_file()
+                else None
+            )
+        return result
+
+    def verify_install(self, version):
+        if (self.install / "VERSION.txt").read_text(encoding="utf-8-sig").strip() != version:
+            raise RuntimeError("Installed version marker differs from expected version")
+        if self.manifest().get("version") != version or (self.install / "INSTALLING.txt").exists():
+            raise RuntimeError("Installation has no consistent completed state")
+        for path, expected in self.inventory().values():
+            if not path.is_file() or digest(path) != expected:
+                raise RuntimeError("Installed payload inventory verification failed: " + path.name)
+        registered = self.registration()
+        if (
+            not registered
+            or registered["DisplayVersion"] != version
+            or not self.install.samefile(registered["InstallLocation"])
+        ):
+            raise RuntimeError("Current-user uninstall registration is missing or inconsistent")
+        if not self.shortcut.is_file():
+            raise RuntimeError("Current-user Start menu shortcut is missing")
+        shortcut_path = str(self.shortcut).replace("'", "''")
+        link = powershell(
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+            f"$l = (New-Object -ComObject WScript.Shell).CreateShortcut('{shortcut_path}'); "
+            "@{ target=$l.TargetPath; arguments=$l.Arguments; workingDirectory=$l.WorkingDirectory } | ConvertTo-Json -Compress"
+        )
+        if (
+            not self.application.samefile(link["target"])
+            or link["arguments"]
+            or not self.install.samefile(link["workingDirectory"])
+        ):
+            raise RuntimeError(
+                "Start menu shortcut does not target the installed application directly"
+            )
+
+    def server(self):
+        try:
+            info = json.loads((self.data / "server-info.json").read_text(encoding="utf-8"))
+            if (
+                not isinstance(info.get("port"), int)
+                or not 1 <= info["port"] <= 65535
+                or not isinstance(info.get("pid"), int)
+                or info["pid"] <= 0
+                or not re.fullmatch(r"[0-9a-f]{32}", info.get("instance", ""))
+                or not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", info.get("launch", ""))
+            ):
+                return None
+            image = self.win.image(info["pid"])
+            if image is None or not image.is_relative_to(self.install):
+                raise RuntimeError("The server is not owned by the installed private runtime")
+            with build_opener(ProxyHandler({})).open(
+                f"http://127.0.0.1:{info['port']}/health", timeout=1
+            ) as response:
+                health = json.load(response)
+            if (
+                health.get("service") != "aruba2930f-local"
+                or health.get("instance") != info["instance"]
+            ):
+                return None
+            if health.get("version") != info.get("version"):
+                raise RuntimeError("Server health and instance metadata versions disagree")
+            return info
+        except FileNotFoundError, json.JSONDecodeError, URLError, TimeoutError, ConnectionError:
+            return None
+
+    def running(self, version):
+        info = wait_for(
+            "Installed local web server did not become healthy", self.server, timeout=60
+        )
+        if info["version"] != version:
+            raise RuntimeError("The actual private runtime is not the expected product version")
+        windows = wait_for(
+            "Dedicated installed application window did not appear",
+            lambda: self.win.windows(self.browser_profile),
+            timeout=60,
+        )
+        if len(windows) != 1:
+            raise RuntimeError("Expected exactly one owned application window")
+        return info, windows[0]
+
+    def stop(self):
+        info = self.server()
+        if info:
+            opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+            base = f"http://127.0.0.1:{info['port']}"
+            with opener.open(base + "/start/" + info["launch"], timeout=5) as response:
+                if response.status != 200:
+                    raise RuntimeError("Local application authentication did not complete")
+            with opener.open(base + "/api/bootstrap", timeout=5) as response:
+                token = json.load(response)["token"]
+            request = Request(
+                base + "/api/shutdown",
+                method="POST",
+                data=b"{}",
+                headers={
+                    "Origin": base,
+                    "Content-Type": "application/json",
+                    "X-Local-Token": token,
+                },
+            )
+            with opener.open(request, timeout=10) as response:
+                if not json.load(response).get("stopped"):
+                    raise RuntimeError("Application did not accept authenticated shutdown")
+            self.win.wait_process(info["pid"])
+        wait_for(
+            "Server instance metadata remained after graceful shutdown",
+            lambda: not (self.data / "server-info.json").exists(),
+            timeout=25,
+        )
+        wait_for(
+            "Installed application host did not release its lifetime guard",
+            lambda: not self.win.mutex_exists(self.product["appMutex"]),
+            timeout=20,
+        )
+        for hwnd in self.win.windows(self.browser_profile):
+            self.win.user.PostMessageW(
+                hwnd, 0x0010, 0, 0
+            )  # WM_CLOSE on this fixture's owned Edge app only.
+        wait_for(
+            "Owned application window did not close",
+            lambda: not self.win.windows(self.browser_profile),
+            timeout=25,
+        )
+
+    def seed_sentinels(self):
+        root = self.data / "distribution-fixture"
+        root.mkdir(exist_ok=False)
+        self.sentinel_db = root / "preserved.sqlite3"
+        with closing(sqlite3.connect(self.sentinel_db)) as db, db:
+            db.execute(
+                "CREATE TABLE fixture_sentinel (id INTEGER PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            db.executemany(
+                "INSERT INTO fixture_sentinel VALUES (?,?)",
+                [(1, "synthetic saved configuration"), (2, "한글 보존 확인")],
+            )
+        (root / "known-hosts.fixture").write_text(
+            "192.0.2.10 synthetic-test-trust-pin\n", encoding="utf-8"
+        )
+        (root / "backup-output.fixture").write_text(
+            "Synthetic backup preservation sentinel; no device data.\n", encoding="utf-8"
+        )
+        (root / "history.fixture.log").write_text(
+            "Synthetic saved history preservation sentinel.\n", encoding="utf-8"
+        )
+        self.sentinels = {str(path.relative_to(self.data)): digest(path) for path in root.iterdir()}
+        self.record["synthetic_state"] = {"files_sha256": self.sentinels, "sqlite_expected_rows": 2}
+
+    def verify_sentinels(self):
+        if self.sentinels is None:
+            return
+        for relative, expected in self.sentinels.items():
+            path = self.data / relative
+            if not path.is_file() or digest(path) != expected:
+                raise RuntimeError("User-data sentinel changed or disappeared: " + relative)
+        with closing(
+            sqlite3.connect(self.sentinel_db.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as db:
+            rows = db.execute("SELECT id, value FROM fixture_sentinel ORDER BY id").fetchall()
+        if rows != [(1, "synthetic saved configuration"), (2, "한글 보존 확인")]:
+            raise RuntimeError("Preserved SQLite sentinel rows changed")
+
+    def repeat(self, executable, version):
+        info, hwnd = self.running(version)
+        before = self.fingerprint()
+        self.win.user.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        wait_for("Application window could not be minimized", lambda: self.win.user.IsIconic(hwnd))
+        started = time.monotonic()
+        self.invoke(executable)
+        wait_for(
+            "Repeat launch did not restore the original application window",
+            lambda: self.win.user.IsWindowVisible(hwnd) and not self.win.user.IsIconic(hwnd),
+            timeout=25,
+        )
+        after, restored = self.running(version)
+        if restored != hwnd or any(
+            after[name] != info[name] for name in ("instance", "pid", "port")
+        ):
+            raise RuntimeError("Repeat launch started a second server or replaced the owned window")
+        if self.fingerprint() != before:
+            raise RuntimeError("Repeat launch rewrote installed payload or version timestamps")
+        self.verify_sentinels()
+        return {
+            "same_window": True,
+            "same_server_pid": True,
+            "same_server_instance": True,
+            "window_handle_before": hwnd,
+            "window_handle_after": restored,
+            "server_pid_before": info["pid"],
+            "server_pid_after": after["pid"],
+            "server_instance_sha256": hashlib.sha256(info["instance"].encode()).hexdigest(),
+            "restore_elapsed_seconds": round(time.monotonic() - started, 6),
+            "installed_hashes_and_timestamps_unchanged": True,
+        }
+
+    def partial(self):
+        candidates = [
+            (name, path) for name, (path, _) in self.inventory().items() if name.endswith(".css")
+        ]
+        if not candidates:
+            raise RuntimeError(
+                "No inventoried static asset is available for the partial-install fixture"
+            )
+        name, path = sorted(candidates)[0]
+        path.unlink()  # A single required static asset, only in the proven disposable profile.
+        return name
+
+    def uninstall(self, executable=None, *, registered=False):
+        if registered:
+            self.invoke(
+                self.registered_uninstaller(), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+            )
+        else:
+            self.invoke(executable, "--uninstall", "--silent")
+        wait_for(
+            "Uninstall did not remove application and Start menu entry",
+            lambda: not self.application.exists() and not self.shortcut.exists(),
+            timeout=30,
+        )
+        if self.registration() is not None:
+            raise RuntimeError("Uninstall registration remains")
+        # Inno's uninstaller deletes itself after its launching process exits.
+        # Do not mistake that transient directory for a broken prior install.
+        wait_for(
+            "Uninstaller did not finish removing the program directory",
+            lambda: not self.install.exists(),
+            timeout=40,
+        )
+        self.verify_sentinels()
+
+    def run(self):
+        self.progress("preflight")
+        if sys.platform != "win32" or not self.args.fixture_account:
+            raise RuntimeError(
+                "Use the Windows companion harness with its disposable fixture account"
+            )
+        self.win = Windows()
+        identity, local, programs = self.win.identity(self.args.expected_user)
+        self.record["identity"] = identity
+        self.record["gui"] = self.win.desktop_identity(self.args.expected_desktop)
+        os_version = sys.getwindowsversion()
+        self.record["windows"] = {
+            "major": os_version.major,
+            "minor": os_version.minor,
+            "build": os_version.build,
+            "product_type": os_version.product_type,
+            "process_bits": ctypes.sizeof(ctypes.c_void_p) * 8,
+            "machine": platform.machine(),
+            "is_windows_11_client": os_version.product_type == 1 and os_version.build >= 22000,
+        }
+        if ctypes.sizeof(ctypes.c_void_p) != 8 or os_version.build < 22000:
+            raise RuntimeError("The fixture requires a 64-bit Windows 11-compatible build")
+        self.product = json.loads(self.args.product.read_text(encoding="utf-8-sig"))
+        self.win.application_title = self.product["windowTitle"]
+        for key in ("installSubdir", "dataSubdir", "applicationExe"):
+            value = self.product[key]
+            if (
+                not isinstance(value, str)
+                or not value
+                or any(ch in value for ch in "/\\:")
+                or value in (".", "..")
+            ):
+                raise RuntimeError("Unsafe product path component")
+        self.install = (local / "Programs" / self.product["installSubdir"]).resolve()
+        self.state_root = (local / self.product["dataSubdir"]).resolve()
+        self.data = self.state_root / "data"
+        self.browser_profile = self.state_root / "browser-profile"
+        self.application = self.install / self.product["applicationExe"]
+        self.shortcut = programs / (self.product["productName"] + ".lnk")
+        self.registry_key = (
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+            + self.product["appId"]
+            + "_is1"
+        )
+        if (
+            self.install.exists()
+            or self.state_root.exists()
+            or self.shortcut.exists()
+            or self.registration() is not None
+        ):
+            raise RuntimeError("Pre-existing installation or user data detected; fixture refused")
+        artifacts = {}
+        for label in ("installer", "previous", "newer"):
+            path = getattr(self.args, label).resolve(strict=True)
+            setattr(self.args, label, path)
+            artifacts[label] = {
+                "sha256": digest(path),
+                "file_version": self.win.file_version(path),
+                "bytes": path.stat().st_size,
+            }
+        current, older, newer = (
+            artifacts[label]["file_version"] for label in ("installer", "previous", "newer")
+        )
+        if not version_tuple(older) < version_tuple(current) < version_tuple(newer):
+            raise RuntimeError("Transition fixtures must satisfy previous < current < newer")
+        self.record["artifacts"] = artifacts
+        self.record["installer_sha256"] = artifacts["installer"]["sha256"]
+        self.ready_for_cleanup = True
+
+        self.progress("first_plain_install_and_automatic_launch")
+        self.invoke(self.args.installer)
+        info, _ = self.running(current)
+        self.verify_install(current)
+        self.seed_sentinels()
+        self.passed(
+            "first_install",
+            automatic_window=True,
+            private_runtime=True,
+            version=info["version"],
+            server_image=str(self.win.image(info["pid"]).relative_to(self.install)),
+        )
+
+        self.progress("repeat_download_restores_existing_window")
+        self.passed("repeat_launch", **self.repeat(self.args.installer, current))
+
+        self.progress("running_application_blocks_replacement_and_uninstall")
+        before, instance = self.fingerprint(), self.server()
+        self.invoke(self.args.newer, "--install", "--silent", "--no-launch", expected=5)
+        self.invoke(self.args.installer, "--uninstall", "--silent", expected=5)
+        if self.fingerprint() != before or self.server()["instance"] != instance["instance"]:
+            raise RuntimeError("Blocked lifecycle operation altered the running application")
+        self.verify_sentinels()
+        self.passed("running_app_blocks_update_and_uninstall", update_exit=5, uninstall_exit=5)
+
+        self.progress("installed_start_menu_relaunch")
+        self.stop()
+        os.startfile(self.shortcut)
+        self.running(current)
+        self.passed("start_menu_relaunch", direct_application_target=True)
+        self.stop()
+
+        self.progress("uninstall_preserves_user_state")
+        self.uninstall(self.args.installer)
+        self.passed("uninstall_preserves_user_state", sqlite_and_file_hashes_unchanged=True)
+
+        self.progress("older_fixture_install")
+        self.invoke(self.args.previous, "--install", "--silent", "--no-launch")
+        self.verify_install(older)
+        self.verify_sentinels()
+        if (self.data / "server-info.json").exists():
+            raise RuntimeError("--no-launch unexpectedly started the server")
+        self.passed("older_fixture_install", version=older, no_launch=True)
+
+        self.progress("upgrade_to_current_and_automatic_launch")
+        self.invoke(self.args.installer)
+        self.running(current)
+        self.verify_install(current)
+        self.verify_sentinels()
+        self.passed(
+            "upgrade_preserves_user_state",
+            previous=older,
+            current=current,
+            sqlite_and_file_hashes_unchanged=True,
+        )
+        self.stop()
+
+        self.progress("same_version_partial_install_repair")
+        removed = self.partial()
+        obsolete = self.install / "localweb" / "distribution_fixture_obsolete.py"
+        if not obsolete.parent.is_dir() or obsolete.exists():
+            raise RuntimeError("Unexpected installation layout for obsolete-module fixture")
+        obsolete_bytes = b"# Synthetic obsolete module; never imported.\nfixture = 'preserve-me'\n"
+        obsolete.write_bytes(obsolete_bytes)
+        self.invoke(self.args.installer, "--repair", "--silent", "--no-launch")
+        self.verify_install(current)
+        self.verify_sentinels()
+        backups = list(
+            (self.data / "repair-backups").glob("*/localweb/distribution_fixture_obsolete.py")
+        )
+        if obsolete.exists() or len(backups) != 1 or backups[0].read_bytes() != obsolete_bytes:
+            raise RuntimeError("Repair did not preserve and remove the obsolete program module")
+        # This backup becomes user data too: later upgrades and uninstall must
+        # preserve it byte-for-byte along with the SQLite, trust and output files.
+        backup_relative = str(backups[0].relative_to(self.data))
+        self.sentinels[backup_relative] = digest(backups[0])
+        self.invoke(self.args.installer)
+        self.running(current)
+        self.passed(
+            "same_version_partial_repair",
+            removed_asset=removed,
+            version=current,
+            starts_after_repair=True,
+            obsolete_module_removed=True,
+            obsolete_module_backup=backup_relative,
+            obsolete_module_sha256=self.sentinels[backup_relative],
+        )
+        self.stop()
+
+        self.progress("corrupt_installed_executable_repair")
+        expected_application = self.inventory()[self.product["applicationExe"]][1]
+        self.application.write_bytes(
+            b"MZ"
+        )  # Invalid PE with valid independent version records intact.
+        self.invoke(self.args.installer, "--repair", "--silent", "--no-launch")
+        self.verify_install(current)
+        self.verify_sentinels()
+        if digest(self.application) != expected_application:
+            raise RuntimeError("Matching EXE did not restore the corrupted application executable")
+        self.invoke(self.args.installer)
+        self.running(current)
+        self.passed(
+            "corrupt_application_executable_repair",
+            marker_registry_manifest_preserved=True,
+            restored_sha256=expected_application,
+            starts_after_repair=True,
+        )
+        self.stop()
+
+        self.progress("missing_uninstall_log_repair")
+        uninstaller = self.registered_uninstaller()
+        uninstall_log = uninstaller.with_suffix(".dat")
+        if not uninstall_log.is_file():
+            raise RuntimeError("Uninstall-log deletion fixture requires an existing registered log")
+        uninstall_log.unlink()
+        self.invoke(self.args.installer, "--repair", "--silent", "--no-launch")
+        self.verify_install(current)
+        repaired_uninstaller = self.registered_uninstaller()
+        if not repaired_uninstaller.with_suffix(".dat").is_file():
+            raise RuntimeError("Matching EXE did not rebuild the registered uninstall log")
+        self.verify_sentinels()
+        self.passed("missing_uninstall_log_repair", registered_basename=repaired_uninstaller.name)
+
+        self.progress("registered_windows_settings_uninstall_and_reinstall")
+        self.uninstall(registered=True)
+        self.invoke(self.args.installer, "--install", "--silent", "--no-launch")
+        self.verify_install(current)
+        self.verify_sentinels()
+        self.passed(
+            "registered_uninstall_and_reinstall",
+            direct_registered_executable=True,
+            repaired_uninstall_log_usable=True,
+            sqlite_and_file_hashes_unchanged=True,
+        )
+
+        self.progress("interrupted_installation_blocks_installed_shortcut")
+        pending = self.install / "INSTALLING.txt"
+        pending.write_text(current + "\n", encoding="ascii")
+        before = self.fingerprint()
+        os.startfile(self.shortcut)
+        dialog = wait_for(
+            "Interrupted installation did not show the installed shortcut's guard dialog",
+            lambda: self.win.application_dialog(self.application, self.product["productName"]),
+            timeout=30,
+        )
+        guard_exit = self.win.dismiss_application_dialog(dialog)
+        if (
+            guard_exit != 3
+            or (self.data / "server-info.json").exists()
+            or self.win.windows(self.browser_profile)
+            or self.fingerprint() != before
+        ):
+            raise RuntimeError(
+                "Installed shortcut did not refuse the interrupted installation cleanly"
+            )
+        self.verify_sentinels()
+        self.passed(
+            "interrupted_installation_blocks_shortcut",
+            actual_shortcut_invoked=True,
+            owned_guard_dialog_acknowledged=True,
+            exit_code=guard_exit,
+            server_not_started=True,
+        )
+        self.invoke(self.args.installer, "--repair", "--silent", "--no-launch")
+        self.verify_install(current)
+
+        self.progress("newer_fixture_install")
+        self.invoke(self.args.newer)
+        self.running(newer)
+        self.verify_install(newer)
+        self.verify_sentinels()
+        self.passed("newer_fixture_install", version=newer)
+
+        self.progress("older_download_keeps_newer_installation")
+        details = self.repeat(self.args.previous, newer)
+        before = self.fingerprint()
+        self.invoke(self.args.previous, "--install", "--silent", "--no-launch")
+        if self.fingerprint() != before:
+            raise RuntimeError("Explicit old installation downgraded the newer product")
+        self.passed("older_download_preserves_newer", **details, explicit_install_noop=True)
+        self.stop()
+
+        self.progress("older_download_refuses_newer_partial_installation")
+        removed = self.partial()
+        before = self.fingerprint()
+        for operation in ("--repair", "--install"):
+            self.invoke(self.args.previous, operation, "--silent", "--no-launch", expected=4)
+        if self.fingerprint() != before:
+            raise RuntimeError("Old download changed an incomplete newer installation")
+        self.verify_sentinels()
+        self.passed(
+            "older_download_refuses_newer_partial",
+            removed_asset=removed,
+            repair_exit=4,
+            install_exit=4,
+        )
+        self.invoke(self.args.newer, "--repair", "--silent", "--no-launch")
+        self.verify_install(newer)
+
+        self.progress("final_uninstall_and_state_preservation")
+        self.uninstall(self.args.newer)
+        self.passed("final_uninstall_preserves_user_state", sqlite_and_file_hashes_unchanged=True)
+        for label, expected in artifacts.items():
+            if digest(getattr(self.args, label)) != expected["sha256"]:
+                raise RuntimeError("A public EXE fixture changed during qualification")
+        self.record["ok"] = True
+        self.record["passed"] = True
+        self.record["phase"] = "complete"
+
+    def execute(self):
+        try:
+            self.run()
+        except Exception as exc:
+            message = re.sub(r"/start/[^\s\"']+", "/start/[redacted]", str(exc))
+            self.record["failure"] = {
+                "phase": self.phase,
+                "type": type(exc).__name__,
+                "message": message,
+            }
+            atomic_json(self.args.output, self.record)
+            if self.ready_for_cleanup:
+                try:
+                    self.stop()
+                except Exception as cleanup:
+                    self.record["cleanup_error"] = (
+                        type(cleanup).__name__ + ": graceful fixture shutdown incomplete"
+                    )
+            print(
+                "Windows distribution validation failed in "
+                + self.phase
+                + ": "
+                + type(exc).__name__,
+                file=sys.stderr,
+            )
+        finally:
+            self.record["finished_utc"] = datetime.now(UTC).isoformat()
+            self.record["unresolved_fixture_processes"] = [
+                child.pid for child in self.children if child.poll() is None
+            ]
+            atomic_json(self.args.output, self.record)
+        return 0 if self.record["passed"] else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("installer", "previous", "newer", "output", "product"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--expected-user", required=True)
+    parser.add_argument("--expected-desktop", required=True)
+    parser.add_argument("--fixture-account", action="store_true")
+    return Trial(parser.parse_args()).execute()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

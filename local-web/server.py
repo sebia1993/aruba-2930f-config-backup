@@ -13,7 +13,6 @@ import sqlite3
 import sys
 import threading
 import time
-import webbrowser
 from contextlib import ExitStack, closing, contextmanager, suppress
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,10 +22,24 @@ from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "core"))
-from localweb.jobs import MANUAL_ACTIONS, Busy, Jobs  # noqa: E402
-from localweb.ping_tools import PingAccountRequired  # noqa: E402
+from localweb.windows_shell import (  # noqa: E402
+    ShellError,
+    application_mutex,
+    load_product,
+    open_application,
+    write_startup_failure,
+)
 
-VERSION = "1.34.0"
+_RUNTIME_IMPORT_ERROR = None
+try:
+    from localweb.jobs import MANUAL_ACTIONS, Busy, Jobs
+    from localweb.ping_tools import PingAccountRequired
+except Exception as error:
+    # Keep the standard-library shell available to report a damaged installation
+    # before any listener or device job can start.
+    _RUNTIME_IMPORT_ERROR = error
+
+VERSION = "1.35.0"
 STATIC = {
     "/": "index.html",
     "/matrix": "matrix.html",
@@ -70,6 +83,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass  # URLs and form data must not enter server logs.
+
+    def _launcher(self):
+        product = getattr(self.server, "product", None)
+        return product.public_exe if product else "Start-Local-Web.cmd"
 
     def _headers(self, code, typ, size=0, **extra):
         self.send_response(code)
@@ -252,7 +269,7 @@ class Handler(BaseHTTPRequestHandler):
         if not app.is_lan and path.startswith("/start/"):
             if not secrets.compare_digest(path[7:].encode(), app.launch.encode()):
                 return self._fail(
-                    403, "실행 링크가 만료되었습니다. Start-Local-Web.cmd를 다시 여세요."
+                    403, f"실행 링크가 만료되었습니다. {self._launcher()}를 다시 여세요."
                 )
             self._headers(
                 303,
@@ -276,12 +293,13 @@ class Handler(BaseHTTPRequestHandler):
                 cookie = f"{app.cookie_name}={app.new_cookie()}; Secure; HttpOnly; SameSite=Strict; Path=/"
                 extra["Set-Cookie"] = cookie
             elif path == "/":
-                page = """<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Aruba 2930F 로컬 접속</title><main style="max-width:42rem;margin:12vh auto;padding:2rem;font:1.15rem/1.8 system-ui"><h1>2930F 로컬 스위치 관리</h1><p>이 브라우저에서 관리 화면을 처음 열 때는 배포 폴더의 <strong>Start-Local-Web.cmd</strong>를 실행하세요. 기본 브라우저에서 이 PC의 관리 화면이 열립니다.</p></main></html>""".encode()
+                destination = "앱 창" if getattr(app, "product", None) else "기본 브라우저"
+                page = f"""<!doctype html><html lang=ko><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Aruba 2930F 로컬 접속</title><main style="max-width:42rem;margin:12vh auto;padding:2rem;font:1.15rem/1.8 system-ui"><h1>2930F 로컬 스위치 관리</h1><p>관리 화면을 열려면 <strong>{self._launcher()}</strong>를 실행하세요. {destination}에서 이 PC의 관리 화면이 열립니다.</p></main></html>""".encode()
                 self._headers(200, "text/html; charset=utf-8", len(page))
                 self.wfile.write(page)
                 return
             else:
-                return self._fail(403, "Start-Local-Web.cmd로 관리 화면을 여세요.")
+                return self._fail(403, f"{self._launcher()}로 관리 화면을 여세요.")
         try:
             if path in STATIC:
                 if (
@@ -653,7 +671,7 @@ def state(directory):
     return directory / "server-info.json"
 
 
-def open_existing(directory, no_browser):
+def open_existing(directory, no_browser, product=None):
     opener = build_opener(ProxyHandler({}))
     for _ in range(60):
         try:
@@ -662,23 +680,30 @@ def open_existing(directory, no_browser):
             address = f"http://127.0.0.1:{port}"
             with closing(opener.open(address + "/health", timeout=0.6)) as response:
                 health = json.load(response)
-            if (
+            valid = (
                 health.get("service") == "aruba2930f-local"
                 and health.get("instance") == info["instance"]
-            ):
-                if not no_browser:
-                    webbrowser.open(address + "/start/" + info["launch"])
-                return
+            )
         except OSError, KeyError, ValueError:
             pass
+        else:
+            if valid:
+                if not no_browser:
+                    open_application(
+                        address + "/start/" + info["launch"], product, directory, reuse=True
+                    )
+                return
         time.sleep(0.15)
     raise RuntimeError("실행 중인 서버의 응답을 기다리는 중입니다. 잠시 후 다시 여세요.")
 
 
 def start(directory, port, no_browser):
+    if _RUNTIME_IMPORT_ERROR is not None:
+        raise _RUNTIME_IMPORT_ERROR
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / "instance.lock").open("a+b") as lock:
+    product = load_product(ROOT)
+    with application_mutex(product), (directory / "instance.lock").open("a+b") as lock:
         lock.seek(0, 2)
         if lock.tell() == 0:
             lock.write(b"0")
@@ -687,7 +712,7 @@ def start(directory, port, no_browser):
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
-            return open_existing(directory, no_browser)
+            return open_existing(directory, no_browser, product)
         try:
             server = LocalServer(("127.0.0.1", port), Handler)
         except OSError as exc:
@@ -697,6 +722,7 @@ def start(directory, port, no_browser):
         with server:
             from localweb.sharing import Sharing
 
+            server.product = product
             server.jobs = Jobs(directory)
             server.sharing = Sharing(server, directory)
             server.launch, server.cookie, server.token = (
@@ -709,20 +735,26 @@ def start(directory, port, no_browser):
                 instance=server.instance,
                 launch=server.launch,
                 version=VERSION,
+                pid=os.getpid(),
+                browserMode="edge-app" if product else "default-browser",
             )
             tmp = state(directory).with_suffix(".tmp")
             tmp.write_text(json.dumps(info), encoding="utf-8")
             tmp.replace(state(directory))
             try:
                 if not no_browser:
-                    webbrowser.open(f"http://127.0.0.1:{server.server_port}/start/{server.launch}")
+                    open_application(
+                        f"http://127.0.0.1:{server.server_port}/start/{server.launch}",
+                        product,
+                        directory,
+                    )
                 server.serve_forever(poll_interval=0.2)
             finally:
                 server.sharing.close()
                 state(directory).unlink(missing_ok=True)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", action="version", version=f"Aruba2930F Local Web {VERSION}")
     parser.add_argument("--smoke-test", action="store_true")
@@ -730,11 +762,17 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path(os.environ["LOCALAPPDATA"]) / "Aruba2930FLocalWeb" / "data",
     )
     parser.add_argument("--no-browser", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    directory = args.data_dir or Path(os.environ["LOCALAPPDATA"]) / "Aruba2930FLocalWeb" / "data"
     try:
+        if _RUNTIME_IMPORT_ERROR is not None:
+            raise _RUNTIME_IMPORT_ERROR
+        if args.data_dir is None:
+            product = load_product(ROOT)
+            if product:
+                directory = Path(os.environ["LOCALAPPDATA"]) / product.data_subdir / "data"
         if args.smoke_test:
             from tempfile import TemporaryDirectory
 
@@ -754,20 +792,36 @@ if __name__ == "__main__":
                 probe.join(5)
             print(json.dumps({"version": VERSION, "ok": True}))
         else:
-            start(args.data_dir, args.port, args.no_browser)
+            start(directory, args.port, args.no_browser)
+        return 0
     except Exception as exc:
-        from aruba2930f_backup.diagnostics import diagnostic_code_for_exception
+        try:
+            from aruba2930f_backup.diagnostics import diagnostic_code_for_exception
 
-        diagnostic = diagnostic_code_for_exception(exc, version=VERSION)
-        if sys.stderr is not None:
-            print(f"Startup diagnostic: {diagnostic}", file=sys.stderr)
-            raise
-        import ctypes
-
-        ctypes.windll.user32.MessageBoxW(
-            0,
-            f"로컬 서버를 시작할 수 없습니다. ZIP 압축 해제와 데이터 폴더의 쓰기 권한을 확인하세요.\n진단 코드 {diagnostic}",
-            "Aruba 2930F",
-            0x10,
+            diagnostic = diagnostic_code_for_exception(exc, version=VERSION)
+        except Exception:
+            diagnostic = "STARTUP-RUNTIME-UNAVAILABLE"
+        write_startup_failure(directory, diagnostic, exc)
+        installed = (ROOT / "product.json").is_file()
+        guidance = (
+            "설치 파일의 복구 기능과 데이터 폴더의 쓰기 권한을 확인하세요."
+            if installed
+            else "ZIP 압축 해제와 데이터 폴더의 쓰기 권한을 확인하세요."
         )
-        sys.exit(1)
+        message = (
+            str(exc)
+            if isinstance(exc, ShellError)
+            else f"로컬 서버를 시작할 수 없습니다. {guidance}"
+        )
+        message += f"\n진단 코드 {diagnostic}"
+        if sys.stderr is not None:
+            print(message, file=sys.stderr)
+        else:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(0, message, "Aruba 2930F", 0x10)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

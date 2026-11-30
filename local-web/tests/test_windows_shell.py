@@ -1,0 +1,217 @@
+"""Installed launch behavior without Edge, Windows APIs, or device connections."""
+
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from localweb import windows_shell as shell
+
+PRODUCT = {
+    "productId": "Aruba2930FLocalWeb",
+    "productName": "Aruba 2930F 네트워크 통합 관리",
+    "publicExe": "Aruba2930F.exe",
+    "dataSubdir": "Aruba2930FLocalWeb",
+    "appMutex": "Local\\Aruba2930FLocalWeb.App",
+    "windowTitle": "Aruba 2930F 로컬 웹",
+}
+EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+PROFILE = r"C:\Users\Operator\AppData\Local\Aruba2930FLocalWeb\browser-profile"
+
+
+class InstalledShellTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "local")}))
+        (self.root / "product.json").write_text(json.dumps(PRODUCT), encoding="utf-8")
+        self.product = shell.load_product(self.root)
+        self.data = self.root / "local" / "Aruba2930FLocalWeb" / "data"
+        self.data.mkdir(parents=True)
+
+    def test_absent_manifest_preserves_portable_mode(self):
+        (self.root / "product.json").unlink()
+        self.assertIsNone(shell.load_product(self.root))
+        launches = []
+        with patch.object(
+            shell.webbrowser, "open", side_effect=lambda url: launches.append(url) or True
+        ):
+            result = shell.open_application("http://127.0.0.1:18765/start/example", None, self.data)
+        self.assertEqual(result, "browser")
+        self.assertEqual(launches, ["http://127.0.0.1:18765/start/example"])
+
+    def test_invalid_manifest_does_not_silently_become_portable(self):
+        for field, value in (
+            ("publicExe", "../other.exe"),
+            ("dataSubdir", ".."),
+            ("appMutex", "Global\\Other"),
+            ("windowTitle", ""),
+        ):
+            with self.subTest(field=field):
+                (self.root / "product.json").write_text(json.dumps({**PRODUCT, field: value}))
+                with self.assertRaises(shell.ShellError) as error:
+                    shell.load_product(self.root)
+                self.assertEqual(error.exception.code, "installed_manifest_invalid")
+
+    def test_default_and_custom_data_roots_do_not_share_browser_ownership(self):
+        standard = shell.browser_profile(self.product, self.data)
+        alternate = shell.browser_profile(self.product, self.root / "alternate")
+        self.assertEqual(standard, self.root / "local" / "Aruba2930FLocalWeb" / "browser-profile")
+        self.assertTrue(alternate.is_relative_to(standard))
+        self.assertNotEqual(standard, alternate)
+        self.assertEqual(alternate, shell.browser_profile(self.product, self.root / "alternate"))
+
+    def test_product_can_configure_an_independent_local_mutex(self):
+        (self.root / "product.json").write_text(
+            json.dumps({**PRODUCT, "appMutex": "Local\\IndependentProduct.Instance"})
+        )
+        product = shell.load_product(self.root)
+        self.assertEqual(product.app_mutex, "Local\\IndependentProduct.Instance")
+
+    def test_process_ownership_requires_exact_executable_and_profile_argument(self):
+        processes = [
+            shell.EdgeProcess(10, 1, EDGE, (EDGE, "--user-data-dir=" + PROFILE)),
+            shell.EdgeProcess(11, 10, EDGE, (EDGE, "--type=renderer")),
+            shell.EdgeProcess(12, 11, EDGE, (EDGE, "--type=utility")),
+            shell.EdgeProcess(20, 1, EDGE, (EDGE, "--user-data-dir=" + PROFILE + "-other")),
+            shell.EdgeProcess(
+                30, 1, r"C:\Unrelated\msedge.exe", (EDGE, "--user-data-dir=" + PROFILE)
+            ),
+            shell.EdgeProcess(40, 1, EDGE, (EDGE, "--comment=" + PROFILE)),
+            shell.EdgeProcess(50, 1, EDGE.upper(), (EDGE, "--user-data-dir", PROFILE.upper())),
+            shell.EdgeProcess(
+                60, 1, EDGE, (EDGE, "--user-data-dir=" + PROFILE, "--user-data-dir=C:\\Other")
+            ),
+        ]
+        self.assertEqual(shell.owned_edge_processes(processes, EDGE, PROFILE), {10, 11, 12, 50})
+
+    def test_window_matching_excludes_other_users_tabs_and_hidden_windows(self):
+        windows = [
+            shell.AppWindow(1, 10, PRODUCT["windowTitle"], True, "Chrome_WidgetWin_1"),
+            shell.AppWindow(2, 20, PRODUCT["windowTitle"], True, "Chrome_WidgetWin_1"),
+            shell.AppWindow(3, 10, "Other application", True, "Chrome_WidgetWin_1"),
+            shell.AppWindow(4, 10, PRODUCT["windowTitle"], False, "Chrome_WidgetWin_1"),
+            shell.AppWindow(5, 10, PRODUCT["windowTitle"], True, "OtherWindow"),
+        ]
+        self.assertEqual(
+            [w.handle for w in shell.app_windows(windows, {10}, PRODUCT["windowTitle"])], [1]
+        )
+
+    def native_environment(self, processes=(), windows=()):
+        closed, restored, spawned = [], [], []
+        self.enterContext(patch.object(shell, "_create_mutex", return_value=99))
+        self.enterContext(patch.object(shell, "_wait_mutex", return_value=True))
+        self.enterContext(patch.object(shell, "_release_mutex"))
+        self.enterContext(patch.object(shell, "_close_handle", side_effect=closed.append))
+        self.enterContext(patch.object(shell, "find_edge", return_value=Path(EDGE)))
+        self.enterContext(patch.object(shell, "_edge_processes", return_value=list(processes)))
+        self.enterContext(patch.object(shell, "_windows", return_value=list(windows)))
+        self.enterContext(
+            patch.object(
+                shell, "_restore_window", side_effect=lambda handle: restored.append(handle) or True
+            )
+        )
+        self.enterContext(
+            patch.object(shell, "_spawn_edge", side_effect=lambda args: spawned.append(args))
+        )
+        return closed, restored, spawned
+
+    def test_duplicate_restores_owned_window_without_starting_another_edge_app(self):
+        profile = shell.browser_profile(self.product, self.data)
+        process = shell.EdgeProcess(10, 1, EDGE, (EDGE, "--user-data-dir=" + str(profile)))
+        window = shell.AppWindow(123, 10, PRODUCT["windowTitle"], True, "Chrome_WidgetWin_1")
+        closed, restored, spawned = self.native_environment([process], [window])
+        result = shell.open_application(
+            "http://127.0.0.1:18765/start/example", self.product, self.data, reuse=True
+        )
+        self.assertEqual(result, "restored")
+        self.assertEqual(restored, [123])
+        self.assertEqual(spawned, [])
+        self.assertEqual(closed, [99])
+
+    def test_first_launch_uses_dedicated_profile_and_marker_excludes_old_windows(self):
+        profile = shell.browser_profile(self.product, self.data)
+        process = shell.EdgeProcess(10, 1, EDGE, (EDGE, "--user-data-dir=" + str(profile)))
+        stale = shell.AppWindow(555, 10, PRODUCT["windowTitle"], True, "Chrome_WidgetWin_1")
+        _, restored, spawned = self.native_environment([process], [stale])
+        url = "http://127.0.0.1:18765/start/secret-launch-token"
+        self.assertEqual(shell.open_application(url, self.product, self.data), "opened")
+        self.assertEqual(restored, [])
+        self.assertEqual(len(spawned), 1)
+        self.assertIn("--app=" + url, spawned[0])
+        self.assertIn("--user-data-dir=" + str(profile), spawned[0])
+        marker = json.loads((self.data / "browser-launch.json").read_text())
+        self.assertEqual(marker["previousWindows"], [555])
+        self.assertEqual(marker["launchId"], hashlib.sha256(url.encode()).hexdigest())
+        self.assertNotIn("secret-launch-token", json.dumps(marker))
+
+    def test_duplicate_during_startup_waits_without_spawning_a_second_window(self):
+        _, restored, spawned = self.native_environment()
+        url = "http://127.0.0.1:18765/start/example"
+        shell.open_application(url, self.product, self.data)
+        with (
+            patch.object(shell.time, "monotonic", side_effect=[0.0, 8.0]),
+            self.assertRaises(shell.ShellError) as error,
+        ):
+            shell.open_application(url, self.product, self.data, reuse=True)
+        self.assertEqual(error.exception.code, "window_starting")
+        self.assertEqual(restored, [])
+        self.assertEqual(len(spawned), 1)
+
+    def test_unrestorable_owned_window_fails_without_creating_duplicate(self):
+        profile = shell.browser_profile(self.product, self.data)
+        process = shell.EdgeProcess(10, 1, EDGE, (EDGE, "--user-data-dir=" + str(profile)))
+        window = shell.AppWindow(123, 10, PRODUCT["windowTitle"], True, "Chrome_WidgetWin_1")
+        _, _, spawned = self.native_environment([process], [window])
+        with (
+            patch.object(shell, "_restore_window", return_value=False),
+            self.assertRaises(shell.ShellError) as error,
+        ):
+            shell.open_application(
+                "http://127.0.0.1:18765/start/example", self.product, self.data, reuse=True
+            )
+        self.assertEqual(error.exception.code, "window_restore_failed")
+        self.assertEqual(spawned, [])
+
+    def test_named_application_mutex_closes_once_even_when_startup_fails(self):
+        closed = []
+        with (
+            patch.object(shell, "_create_mutex", return_value=42),
+            patch.object(shell, "_close_handle", side_effect=closed.append),
+            self.assertRaisesRegex(RuntimeError, "failure"),
+            shell.application_mutex(self.product),
+        ):
+            raise RuntimeError("failure")
+        self.assertEqual(closed, [42])
+
+    def test_missing_edge_reports_clear_failure_without_default_browser_fallback(self):
+        self.native_environment()
+        with (
+            patch.object(
+                shell,
+                "find_edge",
+                side_effect=shell.ShellError("edge_missing", "Microsoft Edge를 찾을 수 없습니다."),
+            ),
+            self.assertRaises(shell.ShellError) as error,
+        ):
+            shell.open_application("http://127.0.0.1:18765/start/example", self.product, self.data)
+        self.assertEqual(error.exception.code, "edge_missing")
+
+    def test_startup_log_does_not_persist_exception_text_paths_or_arguments(self):
+        error = RuntimeError(
+            "password=test-secret http://127.0.0.1/start/private-token C:\\Private"
+        )
+        shell.write_startup_failure(self.data, "A2930-TEST", error)
+        path = self.data / "logs" / "startup.jsonl"
+        row = json.loads(path.read_text())
+        self.assertEqual(row["exception"], "RuntimeError")
+        self.assertEqual(row["diagnostic"], "A2930-TEST")
+        self.assertNotIn("test-secret", path.read_text())
+        self.assertNotIn("private-token", path.read_text())
+        self.assertNotIn("Private", path.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
