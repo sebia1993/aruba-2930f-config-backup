@@ -317,9 +317,12 @@ public static class ArubaDistributionFixtureLogon {
         public string DirectoryName { get; private set; }
         public bool Granted { get; private set; }
         public bool Restored { get; private set; }
-        // Directory query, name lookup and named-object creation only. No ACE
-        // inheritance, subdirectory creation, ownership or DACL modification.
-        public const int AccessMask = 0x00000007;
+        // Query, traverse, object creation and subdirectory creation are the
+        // four directory-specific bits. Win32 namespace helpers may request
+        // them together before opening an individual named object. This is
+        // not DIRECTORY_ALL_ACCESS: no standard rights or ACE inheritance.
+        // Same-token native 0x7/0xF probes and the Win32 cycle must both pass.
+        public const int AccessMask = 0x0000000F;
 
         internal NamespaceLease(string sid) {
             fixtureSid = new SecurityIdentifier(sid);
@@ -545,6 +548,20 @@ public static class ArubaDistributionFixtureLogon {
         ($result.namespace_probe.local_mutex_cycle -join ',') -cne 'absent,created,opened,closed,absent') {
         throw 'The same standard-user token did not pass the session namespace probe.'
     }
+    $directoryAccess = @($result.namespace_probe.directory_access)
+    $directoryMasks = @('0x00000007', '0x0000000F')
+    if ($directoryAccess.Count -ne $directoryMasks.Count) {
+        throw 'Missing native session namespace access evidence.'
+    }
+    for ($index = 0; $index -lt $directoryMasks.Count; $index++) {
+        $probe = $directoryAccess[$index]
+        if ($probe.path -cne $namespaceLease.DirectoryName -or
+            $probe.access_mask -cne $directoryMasks[$index] -or
+            $probe.ntstatus -ne 0 -or $probe.winerror -ne 0 -or
+            $probe.opened -ne $true -or $probe.closed -ne $true) {
+            throw "Native session namespace access probe failed for $($directoryMasks[$index])."
+        }
+    }
     foreach ($mutex in @('app','maintenance','download')) {
         if ($result.namespace_probe.product_mutexes_absent.$mutex -ne $true) {
             throw "The initial $mutex mutex was not confirmed absent under the fixture token."
@@ -679,7 +696,7 @@ public static class ArubaDistributionFixtureLogon {
                             original_gui_dacls_restored=$desktopAclRestored;
                             namespace_session_id=$(if ($namespaceLease) { $namespaceLease.SessionId } else { $null });
                             namespace_directory=$(if ($namespaceLease) { $namespaceLease.DirectoryName } else { $null });
-                            namespace_access_mask='0x00000007';
+                            namespace_access_mask='0x0000000F';
                             scoped_namespace_access_granted=($null -ne $namespaceLease -and $namespaceLease.Granted);
                             original_namespace_dacl_restored=$namespaceAclRestored;
                             profile_cleanup_deferred_until_runner_teardown=$profileCleanupDeferred;

@@ -228,16 +228,27 @@ Windows Server 2025 기반 CI는 실제 Windows 11 클라이언트 시험을 대
 
 호스트의 기존 데스크톱에서 새 표준 계정을 실행하는 CI는 해당 시험 계정의 SID에만
 GUI 및 세션 이름 공간 접근을 임시로 준비한다. 세션 이름 공간은 기존의
-`\Sessions\<현재 세션>\BaseNamedObjects`만 사용하며 조회·탐색·객체 생성 권한
-`0x7`만 부여한다. 전체 시스템 이름 공간이나 제품 잠금 객체의 ACL은 변경하지
+`\Sessions\<현재 세션>\BaseNamedObjects`만 사용하며 조회·탐색·객체 및 하위
+디렉터리 생성의 네 가지 디렉터리 권한 `0xF`만 부여한다. 이는 보안 변경·소유권
+변경·삭제 권한을 포함하는 `DIRECTORY_ALL_ACCESS`가 아니다. 전체 시스템 이름
+공간이나 제품 잠금 객체의 ACL은 변경하지
 않고 관리자 권한 토큰으로 앱을 실행하지 않는다. 같은 시험 토큰에서 임의 이름의
 mutex 생성·열기·닫기·소멸과 기존 제품 mutex 부재를 먼저 확인한다. 준비 실패나
 원래 GUI/이름 공간 DACL의 복원 검증 실패는 배포 검증 실패다. 이 처리는 CI 시험
 환경에만 있으며 사용자 설치 프로그램에는 포함하지 않는다.
 
+이 변경 전의 실제 시험에서는 `0x7` 준비 후에도 Win32의 첫 이름 조회가 거부됐다.
+Win32 호환 구현은 이름 공간을 열 때 하위 디렉터리 생성 비트도 요구한다. 이것은
+Windows 내부 구현을 확인한 증거로 취급하지 않는다. 실제 시험 계정에서 정확한
+경로를 `0x7`과 `0xF`로 각각 여는 네이티브 상태 코드를 기록하고, 두 조회와 기존
+Win32 mutex 동작이 모두 성공해야 환경 준비를 통과시킨다. 실패를 부재나 성공으로
+바꾸거나 추가 이름 공간으로 전환하지 않는다.
+
 참고: [Windows 객체 디렉터리 접근 권한](https://learn.microsoft.com/en-us/windows/win32/devnotes/ntopendirectoryobject),
 [커널 객체 보안 정보 읽기](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-getkernelobjectsecurity),
 [커널 객체 보안 정보 설정](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-setkernelobjectsecurity).
+접근 비트 가설의 참고 구현:
+[ReactOS BaseGetNamedObjectDirectory](https://doxygen.reactos.org/db/d2b/dll_2win32_2kernel32_2client_2utils_8c_source.html).
 
 런처는 데이터 폴더의 `logs`에 단계·설치 상태·검증된 버전·종료 코드와 예외
 종류/HResult를 남긴다. 명령줄 인수·장비 인증 정보·브라우저 실행 토큰은 기록하지

@@ -490,6 +490,70 @@ class Windows:
             return False
         raise ctypes.WinError(ctypes.get_last_error())
 
+    def probe_directory_access(self, session, record_result):
+        if not 0 < session < 0xFFFFFFFF:
+            raise RuntimeError("Native namespace probe requires the expected nonzero session")
+
+        class UnicodeString(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_uint16),
+                ("maximum_length", ctypes.c_uint16),
+                ("buffer", ctypes.c_void_p),
+            ]
+
+        class ObjectAttributes(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_uint32),
+                ("root_directory", wintypes.HANDLE),
+                ("object_name", ctypes.POINTER(UnicodeString)),
+                ("attributes", ctypes.c_uint32),
+                ("security_descriptor", ctypes.c_void_p),
+                ("security_quality_of_service", ctypes.c_void_p),
+            ]
+
+        native = ctypes.WinDLL("ntdll", use_last_error=True)
+        native.NtOpenDirectoryObject.argtypes = [
+            ctypes.POINTER(wintypes.HANDLE),
+            ctypes.c_uint32,
+            ctypes.POINTER(ObjectAttributes),
+        ]
+        native.NtOpenDirectoryObject.restype = ctypes.c_int32
+        native.RtlNtStatusToDosError.argtypes = [ctypes.c_int32]
+        native.RtlNtStatusToDosError.restype = ctypes.c_uint32
+        path = f"\\Sessions\\{session}\\BaseNamedObjects"
+        text = ctypes.create_unicode_buffer(path)
+        length = len(path.encode("utf-16-le"))
+        name = UnicodeString(length, length + 2, ctypes.cast(text, ctypes.c_void_p))
+        attributes = ObjectAttributes()
+        attributes.length = ctypes.sizeof(attributes)
+        attributes.object_name = ctypes.pointer(name)
+        # Open only this existing exact directory. No case-insensitive lookup,
+        # creation, alternate namespace, ACL modification or inherited handle.
+        for mask in (0x00000007, 0x0000000F):
+            handle = wintypes.HANDLE()
+            result = {
+                "path": path,
+                "access_mask": f"0x{mask:08X}",
+                "opened": False,
+                "closed": False,
+            }
+            try:
+                status = native.NtOpenDirectoryObject(
+                    ctypes.byref(handle), mask, ctypes.byref(attributes)
+                )
+                result.update(
+                    ntstatus=status & 0xFFFFFFFF,
+                    ntstatus_hex=f"0x{status & 0xFFFFFFFF:08X}",
+                    winerror=int(native.RtlNtStatusToDosError(status)),
+                    opened=status == 0 and bool(handle),
+                )
+            finally:
+                if handle:
+                    result["closed"] = bool(self.kernel.CloseHandle(handle))
+                    if not result["closed"]:
+                        result["close_winerror"] = ctypes.get_last_error()
+            record_result(result)
+
     def probe_local_mutex(self, name, record_step):
         if not re.fullmatch(r"Local\\Aruba2930F\.FixtureProbe\.[0-9a-f]{32}", name):
             raise RuntimeError("Namespace probe requires a fresh fixture-only Local mutex name")
@@ -864,6 +928,7 @@ class Trial:
             "token_session_id": self.record["identity"]["token_session_id"],
             "process_session_id": self.record["identity"]["process_session_id"],
             "local_mutex_name": name,
+            "directory_access": [],
             "local_mutex_cycle": [],
             "product_mutexes_absent": {},
         }
@@ -875,7 +940,20 @@ class Trial:
             probe["local_mutex_cycle"].append(step)
             atomic_json(self.args.output, self.record)
 
+        def record_directory(result):
+            probe["directory_access"].append(result)
+            atomic_json(self.args.output, self.record)
+
         try:
+            self.win.probe_directory_access(self.args.expected_session, record_directory)
+            if len(probe["directory_access"]) != 2 or any(
+                item["ntstatus"] != 0
+                or item["winerror"] != 0
+                or not item["opened"]
+                or not item["closed"]
+                for item in probe["directory_access"]
+            ):
+                raise RuntimeError("Native session namespace access preflight did not pass")
             self.win.probe_local_mutex(name, record_step)
             names = {
                 "app": self.product["appMutex"],
