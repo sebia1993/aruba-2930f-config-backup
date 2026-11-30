@@ -226,8 +226,20 @@ def test_edge_render_probe_separates_document_and_script(monkeypatch, tmp_path, 
 
         def spawn(arguments, **kwargs):
             assert arguments[2] == "--user-data-dir=" + str(tmp_path / "profile")
-            assert arguments[3:] == ["--no-first-run", "--no-default-browser-check"]
+            assert arguments[3:] == [
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--enable-logging",
+                "--log-file=" + str(tmp_path / "profile" / "chrome_debug.log"),
+            ]
             url = arguments[1].removeprefix("--app=")
+            profile = tmp_path / "profile"
+            profile.mkdir()
+            (profile / "chrome_debug.log").write_text(
+                "[10:20:1130/120000.000:ERROR:sandbox_win.cc(123)] "
+                "Failed to launch process. Error: 5\n",
+                encoding="utf-8",
+            )
 
             def browser():
                 opener = build_opener(ProxyHandler({}))
@@ -248,6 +260,9 @@ def test_edge_render_probe_separates_document_and_script(monkeypatch, tmp_path, 
             request.result(timeout=4)
     assert result["document_written"] is True
     assert result["script_callback_received"] is send_script
+    assert result["browser_log_summary"]["codes"] == [
+        {"source": "sandbox_win", "kind": "launch_result", "value": 5}
+    ]
     assert "127.0.0.1" not in json.dumps(result)
 
 
@@ -262,4 +277,53 @@ def test_edge_render_probe_observation_error_does_not_hide_result(monkeypatch, t
         "script_callback_received": False,
         "launcher_exit_code": 1,
         "observation_error": "RuntimeError",
+        "browser_log_summary": {
+            "available": False,
+            "truncated": False,
+            "counts": {},
+            "codes": [],
+            "read_error": "FileNotFoundError",
+        },
     }
+
+
+def test_edge_log_summary_excludes_raw_data_and_incomplete_lines(tmp_path):
+    path = tmp_path / "chrome_debug.log"
+    path.write_text(
+        "[10:20:1130/120000.000:ERROR:sandbox_win.cc(123)] "
+        "Failed to launch process. Error: 5\n"
+        "[10:20:1130/120000.000:ERROR:render_process_host_impl.cc:456] "
+        "Access is denied: synthetic-private-url\n"
+        "[10:20:1130/120000.000:ERROR:unknown.cc(123)] "
+        "Failed to launch process. Error: 99\n"
+        "[10:20:1130/120000.000:ERROR:sandbox_win.cc(123)] "
+        "Failed to launch process. Error: 4294967296\n"
+        "[10:20:1130/120000.000:ERROR:sandbox_win.cc(123)] "
+        "Failed to launch process. Error: 42",
+        encoding="utf-8",
+    )
+    summary = fixture.edge_log_summary(path)
+    assert summary["available"] and not summary["truncated"]
+    assert summary["counts"] == {"sandbox_win": 2, "render_process_host_impl": 1}
+    assert summary["codes"] == [
+        {"source": "sandbox_win", "kind": "launch_result", "value": 5},
+        {"source": "render_process_host_impl", "kind": "access_denied"},
+    ]
+    assert "synthetic-private-url" not in json.dumps(summary)
+
+
+def test_edge_log_summary_reports_missing_file(tmp_path):
+    summary = fixture.edge_log_summary(tmp_path / "missing.log")
+    assert not summary["available"]
+    assert summary["read_error"] == "FileNotFoundError"
+
+
+def test_edge_log_summary_reads_bounded_tail(tmp_path):
+    path = tmp_path / "chrome_debug.log"
+    path.write_bytes(
+        b"x" * 70000 + b"\n[10:20:1130/120000.000:ERROR:sandbox_win.cc(123)] "
+        b"Failed to launch process. Error: 9\n"
+    )
+    summary = fixture.edge_log_summary(path)
+    assert summary["truncated"]
+    assert summary["codes"] == [{"source": "sandbox_win", "kind": "launch_result", "value": 9}]

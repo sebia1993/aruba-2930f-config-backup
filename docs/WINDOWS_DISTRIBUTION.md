@@ -319,8 +319,8 @@ SID만 제한 SID 목록으로 지정한 합성 제한 토큰을 사용한다. �
 최초 앱 창 검사 실패 후 서버의 정상 종료가 확인되면 같은 시험 오케스트레이터
 토큰/데스크톱에서 제품과 독립된 합성 loopback 페이지를 새 Edge 프로필로 최대
 20초 동안 열어 본문 전송과 JavaScript callback을 분리한다. 실제 앱의 인증,
-데이터, 자산, 연결 유지 코드는 사용하지 않는다. 동일한 브라우저 시작 인수를
-사용하며 sandbox/보안 정책을 변경하지 않는다. 원래 앱의 오류 창이 남아 있어도
+데이터, 자산, 연결 유지 코드는 사용하지 않는다. 기존 앱 모드 시작 인수를 유지하며 합성 시험에만
+브라우저 진단 로깅 인수를 추가한다. sandbox/보안 정책을 변경하지 않는다. 원래 앱의 오류 창이 남아 있어도
 합성 프로필을 구분한다. 진단은 성공한 lifecycle 검증에 추가하지 않으며 실패한
 검증을 통과로 바꾸지 않는다. 기록은 고정된 성공 여부, 런처 종료 코드, 관측된
 소유 프로세스/창 수 및 오류 종류만 포함한다. 원문 URL, 페이지, 명령줄과 제목은
@@ -329,6 +329,15 @@ SID만 제한 SID 목록으로 지정한 합성 제한 토큰을 사용한다. �
 못한 합성 프로세스는 기존 일회용 시험 계정의 teardown 정책을 유지하며 강제
 종료하지 않는다. 합성 페이지까지 실패하면 제품 코드와 독립된 브라우저/시험
 환경의 문제 가능성이 높아지나 Windows 11 실제 환경의 정상/실패를 단정하지 않는다.
+CI637에서 독립 합성 페이지의 본문 쓰기는 성공했으나 JavaScript callback과 renderer
+관측은 실패했다. 제품 서버 수정 대신 이 합성 프로필에서만 `--enable-logging`과
+명시적인 로그 경로를 사용한다. 로그 끝 최대 64 KiB의 완전한 줄 중 고정 소스 파일명,
+오류 종류 및 알려진 숫자 launch result만 요약하며 원문 로그는 receipt나 artifact에
+포함하지 않는다. 누락/읽기 거부는 진단 부재로 기록한다. 로그 파일은 일회용 합성
+프로필 안에만 존재하며 기존 시험 환경 teardown을 따른다. 로깅이 브라우저 실행에
+영향을 줄 수 있으므로 이 진단은 실제 제품 검증을 대체하지 않는다.
+참고: [Chromium Windows 자식 프로세스 로깅](https://chromium.googlesource.com/chromium/src/+/main/content/browser/child_process_launcher_helper_win.cc),
+[Chromium sandbox launch result](https://chromium.googlesource.com/chromium/src/sandbox/+/974cb223bd024249acc0b79c738ef358ccab71a5/policy/win/sandbox_win.cc).
 
 ### 사용자 Windows 11 PC에서 확인할 항목
 

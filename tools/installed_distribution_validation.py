@@ -59,6 +59,65 @@ def atomic_json(path: Path, value):
     pending.replace(path)
 
 
+def edge_log_summary(path: Path):
+    """Return bounded, fixed diagnostic categories, never browser log text."""
+    sources = (
+        "sandbox_win",
+        "broker_services",
+        "target_process",
+        "child_process_launcher_helper",
+        "child_process_launcher_helper_win",
+        "render_process_host_impl",
+        "render_process_host",
+        "gpu_process_host",
+    )
+    result = {"available": False, "truncated": False, "counts": {}, "codes": []}
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, 2)
+            start = max(0, size - 65536)
+            stream.seek(start)
+            data = stream.read(65536)
+    except OSError as exc:
+        result["read_error"] = type(exc).__name__
+        return result
+    result["available"] = True
+    result["truncated"] = bool(start)
+    lines = data.splitlines()
+    if start:
+        lines = lines[1:]
+    if data and not data.endswith((b"\n", b"\r")):
+        lines = lines[:-1]
+    header = re.compile(
+        r"^\[[^\]\r\n]{1,100}:(?:ERROR|WARNING|FATAL):"
+        r"(?:[A-Za-z0-9_./\\-]*[/\\])?(?P<source>\w+)\.cc"
+        r"(?:\(\d+\)|:\d+)\]\s*(?P<message>.*)$",
+        re.ASCII,
+    )
+    for raw in lines:
+        match = header.fullmatch(raw.decode("utf-8", errors="replace"))
+        if not match or match["source"] not in sources:
+            continue
+        source, message = match["source"], match["message"]
+        result["counts"][source] = min(65535, result["counts"].get(source, 0) + 1)
+        # Only fixed numeric fields of recognized process-launch messages.
+        code = re.fullmatch(r"Failed to launch process\. Error: ([0-9]{1,10})", message)
+        if not code:
+            code = re.fullmatch(
+                r"(?:GPU|Renderer) process launch failed: error_code=([0-9]{1,10})", message
+            )
+        if code:
+            value = int(code[1])
+            item = {"source": source, "kind": "launch_result", "value": value}
+            if value <= 0xFFFFFFFF and item not in result["codes"] and len(result["codes"]) < 16:
+                result["codes"].append(item)
+        elif re.search(r"\b(?:Access is denied|ERROR_ACCESS_DENIED)\b", message, re.I):
+            item = {"source": source, "kind": "access_denied"}
+            if item not in result["codes"] and len(result["codes"]) < 16:
+                result["codes"].append(item)
+    return result
+
+
 def edge_render_probe(edge, profile, observe, timeout=20):
     """Independent, synthetic, same-token browser test; never a product pass."""
     page = "/" + uuid.uuid4().hex
@@ -93,6 +152,7 @@ def edge_render_probe(edge, profile, observe, timeout=20):
             except OSError:
                 return
 
+    log_path = profile / "chrome_debug.log"
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.timeout = 0.2
         url = f"http://127.0.0.1:{server.server_port}{page}"
@@ -103,6 +163,8 @@ def edge_render_probe(edge, profile, observe, timeout=20):
                 "--user-data-dir=" + str(profile),
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--enable-logging",
+                "--log-file=" + str(log_path),
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -125,6 +187,7 @@ def edge_render_probe(edge, profile, observe, timeout=20):
             result["observation"] = observe(profile, url)
         except Exception as exc:
             result["observation_error"] = type(exc).__name__
+        result["browser_log_summary"] = edge_log_summary(log_path)
     return result
 
 
