@@ -68,6 +68,7 @@ $edgeProcessStops = @()
 $fixtureStartUtc = [DateTime]::UtcNow.AddSeconds(-2)
 $failureEventLogSummary = @()
 $childLaunches = @()
+$cdbLowBoxTrace = $null
 $expectedHashes = @{
     installer = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
     previous = (Get-FileHash -LiteralPath $previousPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -532,7 +533,7 @@ public static class ArubaDistributionFixtureLogon {
         public bool Exited { get; internal set; }
         public bool SuspendedChildCleanupAttempted { get; internal set; }
         public ChildLaunchEvidence(string purpose) {
-            if (purpose != "lifecycle" && purpose != "failure_diagnostics")
+            if (purpose != "lifecycle" && purpose != "failure_diagnostics" && purpose != "lowbox_trace")
                 throw new ArgumentException("Unexpected fixture child purpose");
             Purpose = purpose;
         }
@@ -1129,6 +1130,74 @@ public static class ArubaDistributionFixtureLogon {
     } catch {
         $hostLowBoxProbe = 'err:' + $_.Exception.GetType().Name
     }
+    try {
+        $cdbExe = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+        $cscExe = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        if ((Test-Path -LiteralPath $cdbExe -PathType Leaf) -and (Test-Path -LiteralPath $cscExe -PathType Leaf)) {
+            $probeCs = Join-Path $root 'lowbox_probe.cs'
+            $probeExe = Join-Path $root 'lowbox_probe.exe'
+            $cdbScript = Join-Path $root 'cdb_cmds.txt'
+            $cdbLog = Join-Path $resultDirectory 'cdb_trace.txt'
+            @'
+using System;
+using System.Runtime.InteropServices;
+static class Probe {
+    [StructLayout(LayoutKind.Sequential)]
+    struct SecCaps { public IntPtr sid, caps; public uint count, res; }
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool ConvertStringSidToSidW(string s, out IntPtr sid);
+    [DllImport("kernelbase.dll", SetLastError = true)]
+    static extern bool CreateAppContainerToken(IntPtr tok, ref SecCaps caps, out IntPtr outTok);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr h);
+    static int Main() {
+        IntPtr sid;
+        if (!ConvertStringSidToSidW("S-1-15-2-1-2-3-4-5-6-7", out sid)) return 2;
+        var caps = new SecCaps { sid = sid };
+        IntPtr tok;
+        bool ok = CreateAppContainerToken(IntPtr.Zero, ref caps, out tok);
+        int err = ok ? 0 : Marshal.GetLastWin32Error();
+        if (tok != IntPtr.Zero) CloseHandle(tok);
+        Console.WriteLine("PROBE_RESULT=" + ok + ":" + err);
+        return ok ? 0 : 1;
+    }
+}
+'@ | Set-Content -LiteralPath $probeCs -Encoding ascii
+            & $cscExe /nologo /platform:x64 ("/out:" + $probeExe) $probeCs | Out-Null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $probeExe -PathType Leaf)) {
+                "bu kernelbase!CreateAppContainerToken `"wt -l 8 -oR; q`"`r`ng`r`n" | Set-Content -LiteralPath $cdbScript -Encoding ascii
+                $traceLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lowbox_trace')
+                $childLaunches += $traceLaunch
+                $cdbArgs = ('-G -logo "' + $cdbLog + '" -cf "' + $cdbScript + '" "' + $probeExe + '"')
+                $cdbExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
+                    $cdbExe, $cdbArgs, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
+                    $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $sid, $traceLaunch, 60000)
+                if (Test-Path -LiteralPath $cdbLog -PathType Leaf) {
+                    $rawLines = @(Get-Content -LiteralPath $cdbLog -Encoding utf8 -ErrorAction SilentlyContinue)
+                    $filtered = @($rawLines | Where-Object {
+                        $_ -match 'ntdll!|kernelbase!|KERNELBASE!|rpcrt4!|RPCRT4!|sechost!|advapi32!|userenv!|c0000022|C0000022|PROBE_RESULT|eax=|rax=|=>|instructions were executed'
+                    } | Select-Object -First 250 | ForEach-Object {
+                        $line = $_ -replace [regex]::Escape($name), '<user>'
+                        $line = $line -replace [regex]::Escape($env:COMPUTERNAME), '<host>'
+                        $line = $line -replace 'S-1-5-21-[0-9-]+', '<user_sid>'
+                        $line = $line -replace 'S-1-5-5-[0-9-]+', '<logon_sid>'
+                        $line
+                    })
+                    $cdbLowBoxTrace = @{
+                        exit_code = [uint32]$cdbExit
+                        total_lines = $rawLines.Count
+                        filtered_lines = $filtered
+                    }
+                } else {
+                    $cdbLowBoxTrace = @{ exit_code = [uint32]$cdbExit; error = 'no_log_file' }
+                }
+            } else {
+                $cdbLowBoxTrace = @{ error = 'csc_failed_' + $LASTEXITCODE }
+            }
+        }
+    } catch {
+        $cdbLowBoxTrace = @{ error = $_.Exception.GetType().Name + ':' + $_.Exception.Message }
+    }
     $mainLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lifecycle')
     $childLaunches += $mainLaunch
     $exitCode = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
@@ -1450,6 +1519,7 @@ public static class ArubaDistributionFixtureLogon {
                             dosdevices_namespace_lease_error=$dosDevicesNamespaceLeaseError;
                             original_dosdevices_namespace_dacl_restored=$dosDevicesNamespaceAclRestored;
                             host_lowbox_probe=$hostLowBoxProbe;
+                            cdb_lowbox_trace=$cdbLowBoxTrace;
                             edge_process_stop_trace_registered=$edgeTraceRegistered;
                             edge_process_stop_trace_error=$edgeTraceError;
                             edge_process_stops=$edgeProcessStops;
