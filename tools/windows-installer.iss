@@ -148,16 +148,17 @@ end;
 
 procedure ArchiveFile(Source, Name: String);
 var
-  Destination, BackupParent: String;
+  Destination, BackupParent, Stamp: String;
   Suffix: Integer;
 begin
   if ArchiveRoot = '' then begin
     BackupParent := ExpandConstant('{localappdata}\{#DataSubdir}\data\repair-backups');
-    ArchiveRoot := BackupParent + '\' + GetDateTimeString('yyyymmdd-hhnnss', '', '');
+    Stamp := GetDateTimeString('yyyymmdd-hhnnss', #0, #0);
+    ArchiveRoot := BackupParent + '\' + Stamp;
     Suffix := 0;
     while DirExists(ArchiveRoot) do begin
       Suffix := Suffix + 1;
-      ArchiveRoot := BackupParent + '\' + GetDateTimeString('yyyymmdd-hhnnss', '', '') + '-' + IntToStr(Suffix);
+      ArchiveRoot := BackupParent + '\' + Stamp + '-' + IntToStr(Suffix);
     end;
   end;
   Destination := AddBackslash(ArchiveRoot) + Name;
