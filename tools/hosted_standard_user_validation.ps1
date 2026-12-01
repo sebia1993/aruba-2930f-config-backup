@@ -645,7 +645,7 @@ public static class ArubaDistributionFixtureLogon {
             int status;
             if (isNamedPipe) {
                 IoStatusBlock ioStatus;
-                status = NtOpenFile(out handle, 0x00060000, ref attributes, out ioStatus, 7, 0); // READ_CONTROL | WRITE_DAC
+                status = NtOpenFile(out handle, 0x00060000, ref attributes, out ioStatus, 3, 1); // READ_CONTROL | WRITE_DAC, FILE_SHARE_READ|WRITE, FILE_DIRECTORY_FILE
             } else {
                 status = NtOpenDirectoryObject(out handle, 0x00060000, ref attributes); // READ_CONTROL | WRITE_DAC
             }
@@ -1142,6 +1142,16 @@ public static class ArubaDistributionFixtureLogon {
         if ($null -ne $dosDevicesNamespaceLease) {
             try { $dosDevicesNamespaceLease.Dispose() } catch { }
             $dosDevicesNamespaceLease = $null
+        }
+    }
+    try {
+        $namedPipeAppContainerLease = [ArubaDistributionFixtureLogon]::OpenNamedPipeAppContainerLease($sid)
+        $namedPipeAppContainerLease.Apply()
+    } catch {
+        $namedPipeAppContainerLeaseError = $_.Exception.GetType().Name + ':' + $_.Exception.Message
+        if ($null -ne $namedPipeAppContainerLease) {
+            try { $namedPipeAppContainerLease.Dispose() } catch { }
+            $namedPipeAppContainerLease = $null
         }
     }
     try {
