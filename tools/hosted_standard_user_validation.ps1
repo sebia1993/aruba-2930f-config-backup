@@ -1145,16 +1145,6 @@ public static class ArubaDistributionFixtureLogon {
         }
     }
     try {
-        $namedPipeAppContainerLease = [ArubaDistributionFixtureLogon]::OpenNamedPipeAppContainerLease($sid)
-        $namedPipeAppContainerLease.Apply()
-    } catch {
-        $namedPipeAppContainerLeaseError = $_.Exception.GetType().Name + ':' + $_.Exception.Message
-        if ($null -ne $namedPipeAppContainerLease) {
-            try { $namedPipeAppContainerLease.Dispose() } catch { }
-            $namedPipeAppContainerLease = $null
-        }
-    }
-    try {
         Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName = 'msedge.exe'" `
             -SourceIdentifier $edgeTraceSource -ErrorAction Stop | Out-Null
         $edgeTraceRegistered = $true
@@ -1214,18 +1204,16 @@ static class Probe {
 '@ | Set-Content -LiteralPath $probeCs -Encoding ascii
                 & $cscExe /nologo /platform:x64 ("/out:" + $probeExe) $probeCs | Out-Null
                 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $probeExe -PathType Leaf)) {
-                    $cdbStep1 = Join-Path $root 'cdb_step1.txt'
-                    $cdbNcf = Join-Path $root 'cdb_ncf.txt'
                     @'
+bu kernelbase!CreateAppContainerToken "bp /1 ntdll!NtCreateFile; g"
+g
 r rdx, r8
-dq @r8 L3
+dq @r8 L4
 dS poi(@r8+0x10)
-gu
-r eax
+.if (poi(@r8+0x8) != 0) { !handle poi(@r8+0x8) f }
+dq @rsp L10
 q
-'@ | Set-Content -LiteralPath $cdbNcf -Encoding ascii
-                    ('bp ntdll!NtCreateFile "$$><' + $cdbNcf + '"' + "`r`ng`r`n") | Set-Content -LiteralPath $cdbStep1 -Encoding ascii
-                    ('bu kernelbase!CreateAppContainerToken "$$><' + $cdbStep1 + '"' + "`r`ng`r`n") | Set-Content -LiteralPath $cdbScript -Encoding ascii
+'@ | Set-Content -LiteralPath $cdbScript -Encoding ascii
                     $traceLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lowbox_trace')
                     $childLaunches += $traceLaunch
                     $cdbArgs = ('-G -logo "' + $cdbLog + '" -cf "' + $cdbScript + '" "' + $probeExe + '"')
