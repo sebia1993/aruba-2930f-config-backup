@@ -1165,7 +1165,7 @@ static class Probe {
 '@ | Set-Content -LiteralPath $probeCs -Encoding ascii
             & $cscExe /nologo /platform:x64 ("/out:" + $probeExe) $probeCs | Out-Null
             if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $probeExe -PathType Leaf)) {
-                "bu kernelbase!CreateAppContainerToken `"wt -l 8 -oR; q`"`r`ng`r`n" | Set-Content -LiteralPath $cdbScript -Encoding ascii
+                "bu kernelbase!CreateAppContainerToken `"wt -l 5 -oR; q`"`r`ng`r`n" | Set-Content -LiteralPath $cdbScript -Encoding ascii
                 $traceLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lowbox_trace')
                 $childLaunches += $traceLaunch
                 $cdbArgs = ('-G -logo "' + $cdbLog + '" -cf "' + $cdbScript + '" "' + $probeExe + '"')
@@ -1175,8 +1175,9 @@ static class Probe {
                 if (Test-Path -LiteralPath $cdbLog -PathType Leaf) {
                     $rawLines = @(Get-Content -LiteralPath $cdbLog -Encoding utf8 -ErrorAction SilentlyContinue)
                     $filtered = @($rawLines | Where-Object {
-                        $_ -match 'ntdll!|kernelbase!|KERNELBASE!|rpcrt4!|RPCRT4!|sechost!|advapi32!|userenv!|c0000022|C0000022|PROBE_RESULT|eax=|rax=|=>|instructions were executed'
-                    } | Select-Object -First 250 | ForEach-Object {
+                        ($_ -match 'ntdll!Nt|ntdll!Zw|ntdll!Csr|KERNELBASE!Base|KERNELBASE!Create|KERNELBASE!App|KERNELBASE!Open|rpcrt4!|RPCRT4!|sechost!|advapi32!|userenv!|c0000022|C0000022|PROBE_RESULT|instructions were executed') -and
+                        ($_ -notmatch 'RtlpFc|RtlDebugAllocate|RtlpAllocate|RtlIntegerToUnicode|RtlpValidateHeap|RtlEnterCriticalSection|RtlLeaveCriticalSection|_security_check_cookie|memset|memcpy')
+                    } | Select-Object -Last 300 | ForEach-Object {
                         $line = $_ -replace [regex]::Escape($name), '<user>'
                         $line = $line -replace [regex]::Escape($env:COMPUTERNAME), '<host>'
                         $line = $line -replace 'S-1-5-21-[0-9-]+', '<user_sid>'
