@@ -52,18 +52,8 @@ $appContainerNamespaceLease = $null
 $appContainerNamespaceAclRestored = $false
 $windowStationsNamespaceLease = $null
 $windowStationsNamespaceAclRestored = $false
-$sessionRootLease = $null
-$sessionRootAclRestored = $false
-$sessionRootLeaseError = $null
-$restrictedNamespaceLease = $null
-$restrictedNamespaceAclRestored = $false
-$restrictedNamespaceLeaseError = $null
-$dosDevicesNamespaceLease = $null
-$dosDevicesNamespaceAclRestored = $false
-$dosDevicesNamespaceLeaseError = $null
 $namedPipeAppContainerLease = $null
 $namedPipeAppContainerAclRestored = $false
-$namedPipeAppContainerLeaseError = $null
 $edgeTraceSource = 'Aruba2930FEdgeStop-' + [guid]::NewGuid().ToString('N')
 $edgeTraceRegistered = $false
 $edgeTraceError = $null
@@ -71,7 +61,6 @@ $edgeProcessStops = @()
 $fixtureStartUtc = [DateTime]::UtcNow.AddSeconds(-2)
 $failureEventLogSummary = @()
 $childLaunches = @()
-$cdbLowBoxTrace = $null
 $expectedHashes = @{
     installer = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
     previous = (Get-FileHash -LiteralPath $previousPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -199,38 +188,6 @@ public static class ArubaDistributionFixtureLogon {
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetUserObjectSecurity(IntPtr handle, ref uint information, byte[] descriptor);
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ConvertStringSidToSidW(string stringSid, out IntPtr sid);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr LocalFree(IntPtr memory);
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool LogonUserW(string user, string domain, IntPtr password, uint logonType, uint logonProvider, out IntPtr token);
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SecurityCapabilities {
-        public IntPtr AppContainerSid;
-        public IntPtr Capabilities;
-        public uint CapabilityCount;
-        public uint Reserved;
-    }
-    [DllImport("kernelbase.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CreateAppContainerToken(IntPtr token, ref SecurityCapabilities capabilities, out IntPtr outToken);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CreateRestrictedToken(IntPtr existing, uint flags, uint disableCount, IntPtr disableSids, uint deleteCount, IntPtr deletePrivs, uint restrictCount, IntPtr restrictSids, out IntPtr newToken);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ImpersonateLoggedOnUser(IntPtr token);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool RevertToSelf();
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr GetCurrentProcess();
-    [DllImport("ntdll.dll", ExactSpelling = true)]
-    private static extern int RtlGetLastNtStatus();
-
     [StructLayout(LayoutKind.Sequential)]
     private struct IoStatusBlock {
         public IntPtr statusOrPointer;
@@ -240,216 +197,6 @@ public static class ArubaDistributionFixtureLogon {
     private static extern int NtOpenFile(
         out IntPtr fileHandle, uint desiredAccess, ref ObjectAttributes attributes,
         out IoStatusBlock ioStatus, uint shareAccess, uint openOptions);
-    [DllImport("ntdll.dll", ExactSpelling = true)]
-    private static extern int NtOpenSymbolicLinkObject(out IntPtr handle, uint access, ref ObjectAttributes attributes);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetTokenInformation(IntPtr token, int information, IntPtr buffer, uint length);
-    [DllImport("advapi32.dll")]
-    private static extern uint GetLengthSid(IntPtr sid);
-
-    private static string RedactSid(SecurityIdentifier sid) {
-        if (sid == null) return "null";
-        string v = sid.Value;
-        if (v.StartsWith("S-1-5-5-", StringComparison.Ordinal)) return "logon_sid";
-        if (v.StartsWith("S-1-5-21-", StringComparison.Ordinal)) return "domain_or_local_user";
-        return v;
-    }
-
-    private static string TryCreateLowBox(IntPtr impToken, IntPtr argToken, ref SecurityCapabilities caps) {
-        if (impToken != IntPtr.Zero && !ImpersonateLoggedOnUser(impToken)) {
-            return "impErr=" + Marshal.GetLastWin32Error();
-        }
-        try {
-            IntPtr outTok = IntPtr.Zero;
-            bool ok = CreateAppContainerToken(argToken, ref caps, out outTok);
-            int err = ok ? 0 : Marshal.GetLastWin32Error();
-            int st = ok ? 0 : RtlGetLastNtStatus();
-            if (outTok != IntPtr.Zero) CloseHandle(outTok);
-            return String.Format(CultureInfo.InvariantCulture, "{0}:{1}:0x{2:X8}", ok, err, unchecked((uint)st));
-        } finally {
-            if (impToken != IntPtr.Zero) RevertToSelf();
-        }
-    }
-
-    private static string TryLuaVariant(IntPtr hostToken, string[] disableSidStrings, uint extraFlags, string integritySidString, ref SecurityCapabilities caps) {
-        var rawSids = new List<IntPtr>();
-        IntPtr disableBuf = IntPtr.Zero, restricted = IntPtr.Zero, ilSid = IntPtr.Zero, ilBuf = IntPtr.Zero;
-        try {
-            uint disableCount = 0;
-            if (disableSidStrings != null && disableSidStrings.Length > 0) {
-                int stride = Marshal.SizeOf(typeof(SidAndAttributes));
-                disableBuf = Marshal.AllocHGlobal(stride * disableSidStrings.Length);
-                for (int i = 0; i < disableSidStrings.Length; i++) {
-                    IntPtr s = IntPtr.Zero;
-                    if (!ConvertStringSidToSidW(disableSidStrings[i], out s))
-                        return "sidErr=" + Marshal.GetLastWin32Error();
-                    rawSids.Add(s);
-                    var entry = new SidAndAttributes { sid = s, attributes = 0 };
-                    Marshal.StructureToPtr(entry, IntPtr.Add(disableBuf, i * stride), false);
-                }
-                disableCount = (uint)disableSidStrings.Length;
-            }
-            if (!CreateRestrictedToken(hostToken, 0x4 | extraFlags, disableCount, disableBuf, 0, IntPtr.Zero, 0, IntPtr.Zero, out restricted))
-                return "crtErr=" + Marshal.GetLastWin32Error();
-            if (!String.IsNullOrEmpty(integritySidString)) {
-                if (!ConvertStringSidToSidW(integritySidString, out ilSid))
-                    return "ilSidErr=" + Marshal.GetLastWin32Error();
-                var label = new SidAndAttributes { sid = ilSid, attributes = 0x20 }; // SE_GROUP_INTEGRITY
-                uint structSize = (uint)Marshal.SizeOf(typeof(SidAndAttributes));
-                uint totalLen = structSize + GetLengthSid(ilSid);
-                ilBuf = Marshal.AllocHGlobal((int)totalLen);
-                Marshal.StructureToPtr(label, ilBuf, false);
-                if (!SetTokenInformation(restricted, 25, ilBuf, totalLen))
-                    return "setIlErr=" + Marshal.GetLastWin32Error();
-            }
-            return TryCreateLowBox(restricted, restricted, ref caps);
-        } finally {
-            if (ilBuf != IntPtr.Zero) Marshal.FreeHGlobal(ilBuf);
-            if (ilSid != IntPtr.Zero) LocalFree(ilSid);
-            if (restricted != IntPtr.Zero) CloseHandle(restricted);
-            if (disableBuf != IntPtr.Zero) Marshal.FreeHGlobal(disableBuf);
-            foreach (IntPtr s in rawSids) LocalFree(s);
-        }
-    }
-
-    private static string ExtractLabelSummary(byte[] sdBytes) {
-        var sd = new RawSecurityDescriptor(sdBytes, 0);
-        if (sd.SystemAcl == null || sd.SystemAcl.Count == 0) return "none";
-        var parts = new List<string>();
-        for (int i = 0; i < sd.SystemAcl.Count && i < 8; i++) {
-            GenericAce ace = sd.SystemAcl[i];
-            byte[] raw = new byte[ace.BinaryLength];
-            ace.GetBinaryForm(raw, 0);
-            if (raw.Length >= 16) {
-                uint mask = BitConverter.ToUInt32(raw, 4);
-                string sidText = new SecurityIdentifier(raw, 8).Value;
-                parts.Add(String.Format(CultureInfo.InvariantCulture, "t=0x{0:X2}:f=0x{1:X2}:m=0x{2:X}:{3}", raw[0], raw[1], mask, sidText));
-            }
-        }
-        return parts.Count == 0 ? "empty" : String.Join("|", parts);
-    }
-
-    private static string InspectObjectLabel(string ntPath, bool isSymlink) {
-        IntPtr text = Marshal.StringToHGlobalUni(ntPath), unicode = IntPtr.Zero, handle = IntPtr.Zero;
-        try {
-            var value = new UnicodeString {
-                length = checked((ushort)(ntPath.Length * 2)),
-                maximumLength = checked((ushort)(ntPath.Length * 2 + 2)),
-                buffer = text
-            };
-            unicode = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
-            Marshal.StructureToPtr(value, unicode, false);
-            var attrs = new ObjectAttributes {
-                length = (uint)Marshal.SizeOf(typeof(ObjectAttributes)),
-                objectName = unicode
-            };
-            int st = isSymlink
-                ? NtOpenSymbolicLinkObject(out handle, 0x00020001, ref attrs)
-                : NtOpenDirectoryObject(out handle, 0x00020001, ref attrs);
-            if (st != 0) return String.Format(CultureInfo.InvariantCulture, "open=0x{0:X8}", unchecked((uint)st));
-            uint needed = 0;
-            GetKernelObjectSecurity(handle, 0x10, null, 0, out needed); // LABEL_SECURITY_INFORMATION
-            if (needed < 20 || needed > 65536) return "lblSize=" + needed;
-            byte[] sdBytes = new byte[needed];
-            if (!GetKernelObjectSecurity(handle, 0x10, sdBytes, needed, out needed))
-                return "lblErr=" + Marshal.GetLastWin32Error();
-            return ExtractLabelSummary(sdBytes);
-        } finally {
-            if (handle != IntPtr.Zero) CloseHandle(handle);
-            if (unicode != IntPtr.Zero) Marshal.FreeHGlobal(unicode);
-            Marshal.FreeHGlobal(text);
-        }
-    }
-
-    private static string InspectGuiLabel(IntPtr handle) {
-        uint info = 0x10, needed = 0;
-        GetUserObjectSecurity(handle, ref info, null, 0, out needed);
-        if (needed < 20 || needed > 65536) return "lblSize=" + needed;
-        byte[] sdBytes = new byte[needed];
-        if (!GetUserObjectSecurity(handle, ref info, sdBytes, needed, out needed))
-            return "lblErr=" + Marshal.GetLastWin32Error();
-        return ExtractLabelSummary(sdBytes);
-    }
-
-    public static string ProbeHostLowBox(string user, string domain, SecureString password) {
-        IntPtr pkgSid = IntPtr.Zero;
-        if (!ConvertStringSidToSidW("S-1-15-2-1-2-3-4-5-6-7", out pkgSid))
-            return "sid_err=" + Marshal.GetLastWin32Error();
-        try {
-            var caps = new SecurityCapabilities { AppContainerSid = pkgSid, Capabilities = IntPtr.Zero, CapabilityCount = 0, Reserved = 0 };
-            var rows = new List<string>();
-            IntPtr userToken = IntPtr.Zero, hostToken = IntPtr.Zero;
-            IntPtr clear = Marshal.SecureStringToGlobalAllocUnicode(password);
-            try {
-                bool haveHost = OpenProcessToken(GetCurrentProcess(), 0x000F01FF, out hostToken);
-                bool haveFix = LogonUserW(user, domain, clear, 2, 0, out userToken);
-                if (haveHost) {
-                    uint ulen = 0, llen = 0;
-                    IntPtr ubuf = ReadTokenInformation(hostToken, 1, out ulen);
-                    string hostUserSid = null;
-                    try { hostUserSid = new SecurityIdentifier(Marshal.ReadIntPtr(ubuf)).Value; } finally { Marshal.FreeHGlobal(ubuf); }
-                    IntPtr lbuf = ReadTokenInformation(hostToken, 28, out llen);
-                    string hostLogonSid = null;
-                    try {
-                        var lg = (TokenGroupsOne)Marshal.PtrToStructure(lbuf, typeof(TokenGroupsOne));
-                        if (lg.count >= 1) hostLogonSid = new SecurityIdentifier(lg.group.sid).Value;
-                    } finally { Marshal.FreeHGlobal(lbuf); }
-
-                    rows.Add("lua_high=" + TryLuaVariant(hostToken, null, 0, null, ref caps));
-                    rows.Add("lua_medium=" + TryLuaVariant(hostToken, null, 0, "S-1-16-8192", ref caps));
-                    rows.Add("lua_low=" + TryLuaVariant(hostToken, null, 0, "S-1-16-4096", ref caps));
-                    rows.Add("lua_no_user_and_logon=" + TryLuaVariant(hostToken, new[] { hostUserSid, hostLogonSid }, 0, null, ref caps));
-                    if (haveFix) {
-                        rows.Add("fix_on_fix=" + TryCreateLowBox(userToken, userToken, ref caps));
-                        // Also test lua_medium impersonating while creating LowBox on userToken
-                        IntPtr luaMed = IntPtr.Zero, ilSid = IntPtr.Zero, ilBuf = IntPtr.Zero;
-                        try {
-                            if (CreateRestrictedToken(hostToken, 0x4, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out luaMed) &&
-                                ConvertStringSidToSidW("S-1-16-8192", out ilSid)) {
-                                var label = new SidAndAttributes { sid = ilSid, attributes = 0x20 };
-                                uint structSize = (uint)Marshal.SizeOf(typeof(SidAndAttributes));
-                                uint totalLen = structSize + GetLengthSid(ilSid);
-                                ilBuf = Marshal.AllocHGlobal((int)totalLen);
-                                Marshal.StructureToPtr(label, ilBuf, false);
-                                if (SetTokenInformation(luaMed, 25, ilBuf, totalLen)) {
-                                    rows.Add("luamed_on_fix=" + TryCreateLowBox(luaMed, userToken, ref caps));
-                                } else {
-                                    rows.Add("luamed_on_fix=setIlErr=" + Marshal.GetLastWin32Error());
-                                }
-                            }
-                        } finally {
-                            if (ilBuf != IntPtr.Zero) Marshal.FreeHGlobal(ilBuf);
-                            if (ilSid != IntPtr.Zero) LocalFree(ilSid);
-                            if (luaMed != IntPtr.Zero) CloseHandle(luaMed);
-                        }
-                    }
-                }
-                uint sess = CurrentInteractiveSession();
-                string sp = "\\Sessions\\" + sess.ToString(CultureInfo.InvariantCulture);
-                rows.Add("lbl_sess=" + InspectObjectLabel(sp, false));
-                rows.Add("lbl_win=" + InspectObjectLabel(sp + "\\Windows", false));
-                rows.Add("lbl_ws=" + InspectObjectLabel(sp + "\\Windows\\WindowStations", false));
-                rows.Add("lbl_bno=" + InspectObjectLabel(sp + "\\BaseNamedObjects", false));
-                rows.Add("lbl_ac=" + InspectObjectLabel(sp + "\\AppContainerNamedObjects", false));
-                rows.Add("lbl_dos=" + InspectObjectLabel(sp + "\\DosDevices", false));
-                rows.Add("lbl_bnolinks=" + InspectObjectLabel("\\Sessions\\BNOLINKS", false));
-                rows.Add("lbl_bnolinks_s=" + InspectObjectLabel("\\Sessions\\BNOLINKS\\" + sess.ToString(CultureInfo.InvariantCulture), true));
-                rows.Add("lbl_rpc=" + InspectObjectLabel("\\RPC Control", false));
-                rows.Add("lbl_gbno=" + InspectObjectLabel("\\BaseNamedObjects", false));
-                rows.Add("lbl_winsta0=" + InspectGuiLabel(GetProcessWindowStation()));
-                rows.Add("lbl_desktop=" + InspectGuiLabel(GetThreadDesktop(GetCurrentThreadId())));
-                rows.Add("cdb_exists=" + System.IO.File.Exists("C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\cdb.exe"));
-            } finally {
-                Marshal.ZeroFreeGlobalAllocUnicode(clear);
-                if (userToken != IntPtr.Zero) CloseHandle(userToken);
-                if (hostToken != IntPtr.Zero) CloseHandle(hostToken);
-            }
-            return String.Join("; ", rows);
-        } finally {
-            LocalFree(pkgSid);
-        }
-    }
 
     private static string ObjectName(IntPtr handle) {
         if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "Current GUI object unavailable");
@@ -540,13 +287,14 @@ public static class ArubaDistributionFixtureLogon {
         public bool NamespaceLogonAccessGranted { get; internal set; }
         public bool AppContainerNamespaceLogonAccessGranted { get; internal set; }
         public bool WindowStationsNamespaceLogonAccessGranted { get; internal set; }
+        public bool NamedPipeAppContainerLogonAccessGranted { get; internal set; }
         public bool GuiLogonAccessGranted { get; internal set; }
         public uint ResumePreviousCount { get; internal set; }
         public bool Resumed { get; internal set; }
         public bool Exited { get; internal set; }
         public bool SuspendedChildCleanupAttempted { get; internal set; }
         public ChildLaunchEvidence(string purpose) {
-            if (purpose != "lifecycle" && purpose != "failure_diagnostics" && purpose != "lowbox_trace")
+            if (purpose != "lifecycle" && purpose != "failure_diagnostics")
                 throw new ArgumentException("Unexpected fixture child purpose");
             Purpose = purpose;
         }
@@ -615,20 +363,15 @@ public static class ArubaDistributionFixtureLogon {
             throw new InvalidOperationException("Invalid fixture namespace session");
         bool isNamedPipe = relativeDirectory == "NamedPipe\\AppContainerNamedObjects";
         if (!isNamedPipe &&
-            relativeDirectory != "" &&
             relativeDirectory != "BaseNamedObjects" &&
-            relativeDirectory != "BaseNamedObjects\\Restricted" &&
             relativeDirectory != "AppContainerNamedObjects" &&
-            relativeDirectory != "Windows\\WindowStations" &&
-            relativeDirectory != "DosDevices")
+            relativeDirectory != "Windows\\WindowStations")
             throw new ArgumentException("Unsupported session namespace directory");
         // The path is derived only from the verified current session and a fixed
         // allowlist. There is no caller-supplied path, Global fallback, or creation route.
         string name = isNamedPipe
             ? "\\Device\\NamedPipe\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture) + "\\AppContainerNamedObjects"
-            : (relativeDirectory.Length == 0
-                ? "\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture)
-                : "\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture) + "\\" + relativeDirectory);
+            : "\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture) + "\\" + relativeDirectory;
         IntPtr text = Marshal.StringToHGlobalUni(name), unicode = IntPtr.Zero;
         try {
             var value = new UnicodeString();
@@ -720,8 +463,6 @@ public static class ArubaDistributionFixtureLogon {
         public bool Granted { get; private set; }
         public bool Restored { get; private set; }
         public string[] GrantedLogonSids { get { return logonSids.ToArray(); } }
-        public string[] OriginalLogonAceMasks { get; private set; }
-        public string[] OriginalDaclSummary { get; private set; }
         // Mirrors Windows csrss.exe native session directory DACL entries:
         // - interactive user SID: 0x000F000F:flags=0x00 (DIRECTORY_ALL_ACCESS)
         // - logon SID: 0x0002000F:flags=0x00 + 0x10000000:flags=0x0B (InheritOnly)
@@ -734,52 +475,6 @@ public static class ArubaDistributionFixtureLogon {
         public const int NamedPipeLogonAccessMask = 0x00120006;
         public const int InheritAllAccessMask = 0x10000000;
         public const AceFlags InheritOnlyAllFlags = AceFlags.ObjectInherit | AceFlags.ContainerInherit | AceFlags.InheritOnly;
-        // Read/traverse-only mask for \Sessions\<N> root directory.
-        public const int ReadTraverseAccessMask = 0x00020003;
-
-        private static string RedactSidCategory(SecurityIdentifier sid) {
-            if (sid == null) return "null";
-            string v = sid.Value;
-            if (v.StartsWith("S-1-5-5-", StringComparison.Ordinal)) return "logon_sid";
-            if (v.StartsWith("S-1-5-21-", StringComparison.Ordinal)) return "domain_or_local_user";
-            return v;
-        }
-
-        private static string[] ExtractLogonAceMasks(byte[] descriptor) {
-            var masks = new List<string>();
-            RawAcl acl = new RawSecurityDescriptor(descriptor, 0).DiscretionaryAcl;
-            if (acl != null) {
-                for (int index = 0; index < acl.Count; index++) {
-                    var ace = acl[index] as CommonAce;
-                    if (ace != null && ace.AceQualifier == AceQualifier.AccessAllowed &&
-                        ace.SecurityIdentifier != null &&
-                        ace.SecurityIdentifier.Value.StartsWith("S-1-5-5-", StringComparison.Ordinal)) {
-                        masks.Add(String.Format(CultureInfo.InvariantCulture, "0x{0:X8}:flags=0x{1:X2}", unchecked((uint)ace.AccessMask), (byte)ace.AceFlags));
-                    }
-                }
-            }
-            return masks.ToArray();
-        }
-
-        private static string[] ExtractDaclSummary(byte[] descriptor) {
-            var rows = new List<string>();
-            RawAcl acl = new RawSecurityDescriptor(descriptor, 0).DiscretionaryAcl;
-            if (acl != null) {
-                for (int index = 0; index < acl.Count && index < 32; index++) {
-                    var ace = acl[index] as CommonAce;
-                    if (ace != null) {
-                        rows.Add(String.Format(
-                            CultureInfo.InvariantCulture,
-                            "{0}:{1}:0x{2:X8}:flags=0x{3:X2}",
-                            ace.AceQualifier == AceQualifier.AccessAllowed ? "A" : "D",
-                            RedactSidCategory(ace.SecurityIdentifier),
-                            unchecked((uint)ace.AccessMask),
-                            (byte)ace.AceFlags));
-                    }
-                }
-            }
-            return rows.ToArray();
-        }
 
         internal NamespaceLease(string sid, string relativeDirectory, int userMask, int logonMask, bool inheritAll, AceFlags baseFlags) {
             fixtureSid = new SecurityIdentifier(sid);
@@ -790,15 +485,11 @@ public static class ArubaDistributionFixtureLogon {
             SessionId = CurrentInteractiveSession();
             DirectoryName = relativeDirectory == "NamedPipe\\AppContainerNamedObjects"
                 ? "\\Device\\NamedPipe\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture) + "\\AppContainerNamedObjects"
-                : (relativeDirectory.Length == 0
-                    ? "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture)
-                    : "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture) + "\\" + relativeDirectory);
+                : "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture) + "\\" + relativeDirectory;
             directory = OpenSessionNamespace(SessionId, relativeDirectory);
             try {
                 original = ReadNamespaceDacl(directory);
                 NativeDaclBytes(original); // Refuse a missing or unrestricted NULL DACL.
-                OriginalLogonAceMasks = ExtractLogonAceMasks(original);
-                OriginalDaclSummary = ExtractDaclSummary(original);
                 Restored = true; // No mutation until Apply, after the caller owns this lease.
             } catch {
                 CloseHandle(directory);
@@ -852,16 +543,8 @@ public static class ArubaDistributionFixtureLogon {
         }
     }
 
-    public static NamespaceLease OpenSessionRootLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "", NamespaceLease.ReadTraverseAccessMask, NamespaceLease.ReadTraverseAccessMask, false, AceFlags.None);
-    }
-
     public static NamespaceLease OpenNamespaceLease(string fixtureSid) {
         return new NamespaceLease(fixtureSid, "BaseNamedObjects", NamespaceLease.DirectoryAllAccessMask, NamespaceLease.AccessMask, true, AceFlags.None);
-    }
-
-    public static NamespaceLease OpenRestrictedNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "BaseNamedObjects\\Restricted", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false, AceFlags.None);
     }
 
     public static NamespaceLease OpenAppContainerNamespaceLease(string fixtureSid) {
@@ -870,10 +553,6 @@ public static class ArubaDistributionFixtureLogon {
 
     public static NamespaceLease OpenWindowStationsNamespaceLease(string fixtureSid) {
         return new NamespaceLease(fixtureSid, "Windows\\WindowStations", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false, AceFlags.None);
-    }
-
-    public static NamespaceLease OpenDosDevicesNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "DosDevices", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false, AceFlags.None);
     }
 
     public static NamespaceLease OpenNamedPipeAppContainerLease(string fixtureSid) {
@@ -991,18 +670,13 @@ public static class ArubaDistributionFixtureLogon {
     public static uint Run(string user, string domain, SecureString password,
                            string executable, string arguments, string directory,
                            DesktopLease gui, NamespaceLease space, NamespaceLease appContainerSpace,
-                           NamespaceLease windowStationsSpace, NamespaceLease sessionRootSpace,
-                           NamespaceLease restrictedSpace, NamespaceLease dosDevicesSpace,
-                           NamespaceLease namedPipeSpace,
+                           NamespaceLease windowStationsSpace, NamespaceLease namedPipeSpace,
                            string fixtureSid, ChildLaunchEvidence evidence, uint timeout) {
         if (gui == null || space == null || appContainerSpace == null || windowStationsSpace == null ||
-            evidence == null || CurrentInteractiveSession() != space.SessionId ||
+            namedPipeSpace == null || evidence == null || CurrentInteractiveSession() != space.SessionId ||
             appContainerSpace.SessionId != space.SessionId ||
             windowStationsSpace.SessionId != space.SessionId ||
-            (sessionRootSpace != null && sessionRootSpace.SessionId != space.SessionId) ||
-            (restrictedSpace != null && restrictedSpace.SessionId != space.SessionId) ||
-            (dosDevicesSpace != null && dosDevicesSpace.SessionId != space.SessionId) ||
-            (namedPipeSpace != null && namedPipeSpace.SessionId != space.SessionId))
+            namedPipeSpace.SessionId != space.SessionId)
             throw new InvalidOperationException("Active fixture object leases are required before logon");
         var startup = new StartupInfo();
         startup.cb = (uint)Marshal.SizeOf(typeof(StartupInfo));
@@ -1026,24 +700,14 @@ public static class ArubaDistributionFixtureLogon {
             // Query the token of this exact suspended child, never a second
             // logon token. Its account, elevation and both session IDs must match.
             SecurityIdentifier logonSid = ChildLogonSid(info, fixtureSid, space.SessionId, evidence);
-            if (sessionRootSpace != null && sessionRootSpace.Granted) {
-                sessionRootSpace.AddLogonSid(logonSid);
-            }
-            if (dosDevicesSpace != null && dosDevicesSpace.Granted) {
-                dosDevicesSpace.AddLogonSid(logonSid);
-            }
-            if (namedPipeSpace != null && namedPipeSpace.Granted) {
-                namedPipeSpace.AddLogonSid(logonSid);
-            }
             space.AddLogonSid(logonSid);
             evidence.NamespaceLogonAccessGranted = true;
-            if (restrictedSpace != null && restrictedSpace.Granted) {
-                restrictedSpace.AddLogonSid(logonSid);
-            }
             appContainerSpace.AddLogonSid(logonSid);
             evidence.AppContainerNamespaceLogonAccessGranted = true;
             windowStationsSpace.AddLogonSid(logonSid);
             evidence.WindowStationsNamespaceLogonAccessGranted = true;
+            namedPipeSpace.AddLogonSid(logonSid);
+            evidence.NamedPipeAppContainerLogonAccessGranted = true;
             // Microsoft recommends the actual client logon SID on interactive
             // GUI objects; Chromium copies these DACLs into sandbox GUI objects.
             gui.AddLogonSid(logonSid);
@@ -1117,46 +781,8 @@ public static class ArubaDistributionFixtureLogon {
     $appContainerNamespaceLease.Apply()
     $windowStationsNamespaceLease = [ArubaDistributionFixtureLogon]::OpenWindowStationsNamespaceLease($sid)
     $windowStationsNamespaceLease.Apply()
-    try {
-        $sessionRootLease = [ArubaDistributionFixtureLogon]::OpenSessionRootLease($sid)
-        $sessionRootLease.Apply()
-    } catch {
-        $sessionRootLeaseError = $_.Exception.GetType().Name + ':' + $_.Exception.Message
-        if ($null -ne $sessionRootLease) {
-            try { $sessionRootLease.Dispose() } catch { }
-            $sessionRootLease = $null
-        }
-    }
-    try {
-        $restrictedNamespaceLease = [ArubaDistributionFixtureLogon]::OpenRestrictedNamespaceLease($sid)
-        $restrictedNamespaceLease.Apply()
-    } catch {
-        $restrictedNamespaceLeaseError = $_.Exception.GetType().Name + ':' + $_.Exception.Message
-        if ($null -ne $restrictedNamespaceLease) {
-            try { $restrictedNamespaceLease.Dispose() } catch { }
-            $restrictedNamespaceLease = $null
-        }
-    }
-    try {
-        $dosDevicesNamespaceLease = [ArubaDistributionFixtureLogon]::OpenDosDevicesNamespaceLease($sid)
-        $dosDevicesNamespaceLease.Apply()
-    } catch {
-        $dosDevicesNamespaceLeaseError = $_.Exception.GetType().Name + ':' + $_.Exception.Message
-        if ($null -ne $dosDevicesNamespaceLease) {
-            try { $dosDevicesNamespaceLease.Dispose() } catch { }
-            $dosDevicesNamespaceLease = $null
-        }
-    }
-    try {
-        $namedPipeAppContainerLease = [ArubaDistributionFixtureLogon]::OpenNamedPipeAppContainerLease($sid)
-        $namedPipeAppContainerLease.Apply()
-    } catch {
-        $namedPipeAppContainerLeaseError = $_.Exception.GetType().Name + ':' + $_.Exception.Message
-        if ($null -ne $namedPipeAppContainerLease) {
-            try { $namedPipeAppContainerLease.Dispose() } catch { }
-            $namedPipeAppContainerLease = $null
-        }
-    }
+    $namedPipeAppContainerLease = [ArubaDistributionFixtureLogon]::OpenNamedPipeAppContainerLease($sid)
+    $namedPipeAppContainerLease.Apply()
     try {
         Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName = 'msedge.exe'" `
             -SourceIdentifier $edgeTraceSource -ErrorAction Stop | Out-Null
@@ -1175,17 +801,11 @@ public static class ArubaDistributionFixtureLogon {
         if ($argument.Contains('"') -or $argument.EndsWith('\')) { throw 'Unsafe fixture argument' }
     }
     $commandArguments = ($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
-    $hostLowBoxProbe = $null
-    try {
-        $hostLowBoxProbe = [ArubaDistributionFixtureLogon]::ProbeHostLowBox($name, $env:COMPUTERNAME, $password)
-    } catch {
-        $hostLowBoxProbe = 'err:' + $_.Exception.GetType().Name
-    }
     $mainLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lifecycle')
     $childLaunches += $mainLaunch
     $exitCode = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
         $python, $commandArguments, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
-        $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $namedPipeAppContainerLease, $sid, $mainLaunch, [uint32]($TimeoutSeconds * 1000))
+        $windowStationsNamespaceLease, $namedPipeAppContainerLease, $sid, $mainLaunch, [uint32]($TimeoutSeconds * 1000))
     if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) {
         throw "No standard-user lifecycle evidence was produced (exit $exitCode)"
     }
@@ -1198,7 +818,8 @@ public static class ArubaDistributionFixtureLogon {
     if (!$mainLaunch.StartedSuspended -or !$mainLaunch.TokenUserMatches -or !$mainLaunch.StandardToken -or
         !$mainLaunch.SessionMatches -or !$mainLaunch.NamespaceLogonAccessGranted -or
         !$mainLaunch.AppContainerNamespaceLogonAccessGranted -or
-        !$mainLaunch.WindowStationsNamespaceLogonAccessGranted -or !$mainLaunch.GuiLogonAccessGranted -or
+        !$mainLaunch.WindowStationsNamespaceLogonAccessGranted -or
+        !$mainLaunch.NamedPipeAppContainerLogonAccessGranted -or !$mainLaunch.GuiLogonAccessGranted -or
         !$mainLaunch.Resumed -or $mainLaunch.ResumePreviousCount -ne 1 -or !$mainLaunch.Exited) {
         throw 'Actual child logon-session authorization was not confirmed.'
     }
@@ -1263,7 +884,7 @@ public static class ArubaDistributionFixtureLogon {
     # run a separate bounded, read-only capture under the SAME standard-user
     # token/profile/desktop. This mode cannot qualify a lifecycle pass, launch an
     # EXE, stop the server, or change program/data files.
-    if ($hostFailure -and $created -and $desktopLease -and $namespaceLease -and $appContainerNamespaceLease -and $windowStationsNamespaceLease -and $commandArguments) {
+    if ($hostFailure -and $created -and $desktopLease -and $namespaceLease -and $appContainerNamespaceLease -and $windowStationsNamespaceLease -and $namedPipeAppContainerLease -and $commandArguments) {
         $haveDiagnostics = $false
         if (Test-Path -LiteralPath $receipt -PathType Leaf) {
             try {
@@ -1288,7 +909,7 @@ public static class ArubaDistributionFixtureLogon {
                 $childLaunches += $diagnosticLaunch
                 $diagnosticExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
                     $python, $diagnosticCommand, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
-                    $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $namedPipeAppContainerLease, $sid, $diagnosticLaunch, 90000)
+                    $windowStationsNamespaceLease, $namedPipeAppContainerLease, $sid, $diagnosticLaunch, 90000)
                 if (Test-Path -LiteralPath $diagnosticReceipt -PathType Leaf) {
                     $hostDiagnostics = Get-Content -LiteralPath $diagnosticReceipt -Raw -Encoding utf8 |
                         ConvertFrom-Json -AsHashtable
@@ -1346,33 +967,6 @@ public static class ArubaDistributionFixtureLogon {
             $namedPipeAppContainerLease.Dispose()
             $namedPipeAppContainerAclRestored = $namedPipeAppContainerLease.Restored
             if (!$namedPipeAppContainerAclRestored) { throw 'Original NamedPipe AppContainer DACL restoration was not verified.' }
-        } catch {
-            $hostFailure = (($hostFailure, $_.Exception.Message) | Where-Object { $_ }) -join '; '
-        }
-    }
-    if ($null -ne $dosDevicesNamespaceLease) {
-        try {
-            $dosDevicesNamespaceLease.Dispose()
-            $dosDevicesNamespaceAclRestored = $dosDevicesNamespaceLease.Restored
-            if (!$dosDevicesNamespaceAclRestored) { throw 'Original DosDevices namespace DACL restoration was not verified.' }
-        } catch {
-            $hostFailure = (($hostFailure, $_.Exception.Message) | Where-Object { $_ }) -join '; '
-        }
-    }
-    if ($null -ne $restrictedNamespaceLease) {
-        try {
-            $restrictedNamespaceLease.Dispose()
-            $restrictedNamespaceAclRestored = $restrictedNamespaceLease.Restored
-            if (!$restrictedNamespaceAclRestored) { throw 'Original Restricted namespace DACL restoration was not verified.' }
-        } catch {
-            $hostFailure = (($hostFailure, $_.Exception.Message) | Where-Object { $_ }) -join '; '
-        }
-    }
-    if ($null -ne $sessionRootLease) {
-        try {
-            $sessionRootLease.Dispose()
-            $sessionRootAclRestored = $sessionRootLease.Restored
-            if (!$sessionRootAclRestored) { throw 'Original session root namespace DACL restoration was not verified.' }
         } catch {
             $hostFailure = (($hostFailure, $_.Exception.Message) | Where-Object { $_ }) -join '; '
         }
@@ -1481,42 +1075,19 @@ public static class ArubaDistributionFixtureLogon {
                             namespace_access_mask='0x0002000F';
                             scoped_namespace_access_granted=($null -ne $namespaceLease -and $namespaceLease.Granted);
                             namespace_logon_sids=@(if ($namespaceLease) { $namespaceLease.GrantedLogonSids });
-                            namespace_original_logon_ace_masks=@(if ($namespaceLease) { $namespaceLease.OriginalLogonAceMasks });
-                            namespace_original_dacl_summary=@(if ($namespaceLease) { $namespaceLease.OriginalDaclSummary });
                             original_namespace_dacl_restored=$namespaceAclRestored;
                             appcontainer_namespace_directory=$(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.DirectoryName } else { $null });
                             appcontainer_namespace_access_granted=($null -ne $appContainerNamespaceLease -and $appContainerNamespaceLease.Granted);
                             appcontainer_namespace_logon_sids=@(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.GrantedLogonSids });
-                            appcontainer_original_logon_ace_masks=@(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.OriginalLogonAceMasks });
-                            appcontainer_original_dacl_summary=@(if ($appContainerNamespaceLease) { $appContainerNamespaceLease.OriginalDaclSummary });
                             original_appcontainer_namespace_dacl_restored=$appContainerNamespaceAclRestored;
                             windowstations_namespace_directory=$(if ($windowStationsNamespaceLease) { $windowStationsNamespaceLease.DirectoryName } else { $null });
                             windowstations_namespace_access_granted=($null -ne $windowStationsNamespaceLease -and $windowStationsNamespaceLease.Granted);
                             windowstations_namespace_logon_sids=@(if ($windowStationsNamespaceLease) { $windowStationsNamespaceLease.GrantedLogonSids });
-                            windowstations_original_logon_ace_masks=@(if ($windowStationsNamespaceLease) { $windowStationsNamespaceLease.OriginalLogonAceMasks });
                             original_windowstations_namespace_dacl_restored=$windowStationsNamespaceAclRestored;
-                            session_root_directory=$(if ($sessionRootLease) { $sessionRootLease.DirectoryName } else { $null });
-                            session_root_access_granted=($null -ne $sessionRootLease -and $sessionRootLease.Granted);
-                            session_root_original_logon_ace_masks=@(if ($sessionRootLease) { $sessionRootLease.OriginalLogonAceMasks });
-                            session_root_lease_error=$sessionRootLeaseError;
-                            original_session_root_dacl_restored=$sessionRootAclRestored;
-                            restricted_namespace_directory=$(if ($restrictedNamespaceLease) { $restrictedNamespaceLease.DirectoryName } else { $null });
-                            restricted_namespace_access_granted=($null -ne $restrictedNamespaceLease -and $restrictedNamespaceLease.Granted);
-                            restricted_original_dacl_summary=@(if ($restrictedNamespaceLease) { $restrictedNamespaceLease.OriginalDaclSummary });
-                            restricted_namespace_lease_error=$restrictedNamespaceLeaseError;
-                            original_restricted_namespace_dacl_restored=$restrictedNamespaceAclRestored;
-                            dosdevices_namespace_directory=$(if ($dosDevicesNamespaceLease) { $dosDevicesNamespaceLease.DirectoryName } else { $null });
-                            dosdevices_namespace_access_granted=($null -ne $dosDevicesNamespaceLease -and $dosDevicesNamespaceLease.Granted);
-                            dosdevices_original_dacl_summary=@(if ($dosDevicesNamespaceLease) { $dosDevicesNamespaceLease.OriginalDaclSummary });
-                            dosdevices_namespace_lease_error=$dosDevicesNamespaceLeaseError;
-                            original_dosdevices_namespace_dacl_restored=$dosDevicesNamespaceAclRestored;
                             namedpipe_appcontainer_directory=$(if ($namedPipeAppContainerLease) { $namedPipeAppContainerLease.DirectoryName } else { $null });
                             namedpipe_appcontainer_access_granted=($null -ne $namedPipeAppContainerLease -and $namedPipeAppContainerLease.Granted);
-                            namedpipe_appcontainer_original_dacl_summary=@(if ($namedPipeAppContainerLease) { $namedPipeAppContainerLease.OriginalDaclSummary });
-                            namedpipe_appcontainer_lease_error=$namedPipeAppContainerLeaseError;
+                            namedpipe_appcontainer_logon_sids=@(if ($namedPipeAppContainerLease) { $namedPipeAppContainerLease.GrantedLogonSids });
                             original_namedpipe_appcontainer_dacl_restored=$namedPipeAppContainerAclRestored;
-                            host_lowbox_probe=$hostLowBoxProbe;
-                            cdb_lowbox_trace=$cdbLowBoxTrace;
                             edge_process_stop_trace_registered=$edgeTraceRegistered;
                             edge_process_stop_trace_error=$edgeTraceError;
                             edge_process_stops=$edgeProcessStops;

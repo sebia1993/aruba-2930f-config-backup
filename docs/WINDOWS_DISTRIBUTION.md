@@ -252,19 +252,25 @@ Windows Server 2025 기반 CI는 실제 Windows 11 클라이언트 시험을 대
 준비 실패 때 아직 시작되지 않은 시험 프로세스만 회수하며 제품 프로세스를
 강제 종료하지 않는다. 본 시험과 실패 후 진단 로그온의 신원 증거도 분리한다.
 
-세션 이름 공간은 기존의
-`\Sessions\<현재 세션>\BaseNamedObjects`,
-`\Sessions\<현재 세션>\AppContainerNamedObjects`(Edge 렌더러 AppContainer 지원),
-`\Sessions\<현재 세션>\Windows\WindowStations`(Edge 샌드박스 대체 WindowStation 생성 지원)만
-사용하며 `READ_CONTROL`과 조회·탐색·객체 및 하위 디렉터리 생성 권한 `0x0002000F`
-(`GENERIC_READ | GENERIC_WRITE`)만 부여한다. 이는 `DELETE`·`WRITE_DAC`·`WRITE_OWNER`를
-포함하는 `DIRECTORY_ALL_ACCESS`(`0x000F000F`)가 아니며 `CreateAppContainerToken`의 LowBox
-이름 공간 준비에 필요한 최소 범위다. 전체 시스템 이름 공간이나 제품 잠금 객체의 ACL은 변경하지 않고 관리자 권한
-토큰으로 앱을 실행하지 않는다. 같은 시험 토큰에서 임의 이름의 mutex
-생성·열기·닫기·소멸과 기존 제품 mutex 부재를 먼저 확인한다. 준비 실패나 원래
-GUI/이름 공간 DACL의 복원 검증 실패는 배포 검증 실패다. 이 처리는 CI 시험 환경에만
-있으며 사용자 설치 프로그램에는 포함하지 않는다. 브라우저의 sandbox를 끄거나 앱을
-관리자 권한으로 시작하여 시험 환경 문제를 우회하지 않는다.
+세션 이름 공간은 기존의 다음 4개 디렉터리만 허용 목록으로 사용한다.
+
+- `\Sessions\<현재 세션>\BaseNamedObjects`
+- `\Sessions\<현재 세션>\AppContainerNamedObjects`(Edge 렌더러 AppContainer 객체 디렉터리)
+- `\Sessions\<현재 세션>\Windows\WindowStations`(Edge 샌드박스 대체 WindowStation 생성)
+- `\Device\NamedPipe\Sessions\<현재 세션>\AppContainerNamedObjects`(Edge 렌더러 `CreateAppContainerToken`/`BasepCreateLowBoxObjectDirectories`의 NamedPipe 디렉터리; `NtOpenFile`에 `FILE_SHARE_READ | FILE_SHARE_WRITE`와 `FILE_DIRECTORY_FILE`로 열기)
+
+각 디렉터리에는 Windows `csrss.exe`/`basesrv.dll`의 기본 대화형 세션 DACL 구성에 맞춰
+일회용 시험 계정 SID와 일시 중단된 자식 로그온 SID에만 최소 범위 ACE를 임시로 추가한다
+(객체 디렉터리: 시험 사용자 `0x000F000F`, 로그온 SID `0x0002000F` 및 `InheritOnly` `0x10000000`,
+`WindowStations`: `0x0002000F`, NamedPipe `AppContainerNamedObjects`: 시험 사용자 `0x001F0006`,
+로그온 SID `0x00120006` 및 `InheritOnly` `0x10000000`). 전체 시스템 이름 공간이나 제품 잠금
+객체의 ACL은 변경하지 않고 관리자 권한 토큰으로 앱을 실행하지 않는다. 같은 시험 토큰에서
+임의 이름의 mutex 생성·열기·닫기·소멸과 기존 제품 mutex 부재를 먼저 확인한다.
+시작 메뉴 `.lnk` 바로가기 대상 경로 검사는 영문 Windows 환경의 한글 파일명 손상을 막기 위해
+`WScript.Shell` 대신 유니코드 COM(`IShellLinkW` + `IPersistFile::Load`)으로 읽는다.
+준비 실패나 원래 GUI/이름 공간/NamedPipe DACL 5종 전체의 바이트 단위 복원 검증 실패는
+배포 검증 실패다. 이 처리는 CI 시험 환경에만 있으며 사용자 설치 프로그램에는 포함하지 않는다.
+브라우저의 sandbox를 끄거나 앱을 관리자 권한으로 시작하여 시험 환경 문제를 우회하지 않는다.
 
 참고: [Windows 클라이언트 로그온 SID의 GUI 접근](https://learn.microsoft.com/en-us/windows/win32/secauthz/processes-in-the-client-security-context),
 [CreateProcessWithLogonW의 반환 프로세스와 토큰 조회](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createprocesswithlogonw).

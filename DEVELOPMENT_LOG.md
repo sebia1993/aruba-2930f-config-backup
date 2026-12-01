@@ -1,5 +1,59 @@
 # 개발 기록
 
+## 2026-12-01 11:55 KST · WIN-DIST-001 Windows 표준 사용자 전체 라이프사이클 통과 및 진단 코드 정리
+
+브랜치 `feature/local-web-unified-launcher`의 후보 `f85ac55`에 대해 실행한
+[CI Run 46562010154](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/46562010154)에서
+두 Windows 필수 작업이 모두 100% 통과했다.
+
+- `Windows x64 validation and package` 통과 (7m7s): 기존 desktop/local-web 검증,
+  내장 런타임 `--smoke-test`, C# 정책 테스트, 제품 상수 생성, Inno Setup 6.7.4 빌드,
+  공개 EXE 및 CycloneDX 1.6 SBOM(20개 컴포넌트) 생성 통과.
+- `Windows single EXE installation and lifecycle` 통과 (13m45s):
+  실제 산출물 `Aruba2930F-windows-distribution-ci`를 내려받아
+  `Aruba2930F.exe`, `Aruba2930F.exe.sha256`, `windows-distribution-evidence.json`의
+  SHA-256이 `2a51b5c9ef82408e5f5642362aba1631c6da939e9268f822ee47355bfcaf7d3e`로
+  정확히 일치함을 확인했다.
+- `windows-distribution-evidence.json` 확인 결과: `ok=true`, `passed=true`,
+  `phase=complete`, `identity.token_elevated=false`(Windows Server 2025 build 26100,
+  `product_type=3`, `is_windows_11_client=false`), 미해결/잔여 시험 프로세스 0건,
+  호스트 DACL 5종 모두 바이트 단위 복원 검증 통과.
+- 16개 라이프사이클 단계 전체 통과:
+  `first_install`, `repeat_launch`, `running_app_blocks_update_and_uninstall`,
+  `start_menu_relaunch`, `uninstall_preserves_user_state`, `older_fixture_install`,
+  `upgrade_preserves_user_state`, `same_version_partial_repair`,
+  `corrupt_application_executable_repair`, `missing_uninstall_log_repair`,
+  `registered_uninstall_and_reinstall`, `interrupted_installation_blocks_shortcut`,
+  `newer_fixture_install`, `older_download_preserves_newer`,
+  `older_download_refuses_newer_partial`, `final_uninstall_preserves_user_state`.
+
+이번 사이클에서 확정·해결한 3가지 핵심 원인:
+
+1. **보조 로그온(`CreateProcessWithLogonW`)의 Edge AppContainer 샌드박스 차단**:
+   `CreateAppContainerToken`/`BasepCreateLowBoxObjectDirectories`가
+   `\Device\NamedPipe\Sessions\<N>\AppContainerNamedObjects\<AppContainerSid>` 생성 시
+   `STATUS_ACCESS_DENIED`를 반환했다. CI 하네스에 `NtOpenFile(..., FILE_SHARE_READ|FILE_SHARE_WRITE, FILE_DIRECTORY_FILE)`로
+   해당 NPFS 디렉터리 DACL을 일회용 계정 SID와 자식 로그온 SID에만 임시 부여하고
+   `finally`에서 바이트 단위 복원하도록 추가하여 Edge의 기본 AppContainer 샌드박스를
+   그대로 유지한 채 정상 렌더링을 확인했다.
+2. **영문 Windows Server의 한글 `.lnk` 검사 손상**:
+   `tools/installed_distribution_validation.py`의 시작 메뉴 바로가기 조회를
+   `WScript.Shell.CreateShortcut`에서 유니코드 COM(`IShellLinkW` + `IPersistFile::Load`)으로
+   교체해 한글 바로가기 파일명(`Aruba 2930F 네트워크 통합 관리.lnk`)의 대상 경로를
+   정확히 읽도록 수정했다.
+3. **실제 제품 버그(`tools/windows-installer.iss`)**:
+   업그레이드/복구 시 `ArchiveFile`에서 `GetDateTimeString('yyyymmdd-hhnnss', '', '')`가
+   `Char` 매개변수에 빈 문자열을 넘겨 Inno Setup 6.7.4 런타임 `Type Mismatch`를 유발하던
+   결함을 `GetDateTimeString('yyyymmdd-hhnnss', #0, #0)`으로 수정했다.
+
+이번 최종 후보 커밋에서는 조사에 사용했던 임시 진단 코드(`lowbox_probe`,
+미사용 세션 디렉터리 lease 3종, `NamespaceLease` 미사용 진단 헬퍼)를 제거해
+검증된 최소 5개 DACL lease와 영구 진단만 남기고, `docs/WINDOWS_DISTRIBUTION.md` §10과
+이 로그를 최신 구현에 맞춰 함께 갱신한다.
+GitHub-hosted Windows Server 2025 자동 검증은 실제 Windows 11 클라이언트 PC 및
+실장비(Aruba 2930F/2930M) 현장 검증을 대신하지 않으며, `main` 병합·태그·공개
+GitHub Release 게시·완료 메일 발송은 별도 릴리스 승인 절차에 따라 진행한다.
+
 ## 2026-11-30 14:56 KST · WIN-DIST-001 시험 로그온 세션 권한 보완
 
 후보 `6c78c2b8c3aece4428b1db989c4274bedbe83d41`의
