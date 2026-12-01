@@ -227,80 +227,199 @@ public static class ArubaDistributionFixtureLogon {
     [DllImport("ntdll.dll", ExactSpelling = true)]
     private static extern int RtlGetLastNtStatus();
 
+    [DllImport("ntdll.dll", ExactSpelling = true)]
+    private static extern int NtOpenSymbolicLinkObject(out IntPtr handle, uint access, ref ObjectAttributes attributes);
+
+    private static string RedactSid(SecurityIdentifier sid) {
+        if (sid == null) return "null";
+        string v = sid.Value;
+        if (v.StartsWith("S-1-5-5-", StringComparison.Ordinal)) return "logon_sid";
+        if (v.StartsWith("S-1-5-21-", StringComparison.Ordinal)) return "domain_or_local_user";
+        return v;
+    }
+
+    private static string TryCreateLowBox(IntPtr impToken, IntPtr argToken, ref SecurityCapabilities caps) {
+        if (impToken != IntPtr.Zero && !ImpersonateLoggedOnUser(impToken)) {
+            return "impErr=" + Marshal.GetLastWin32Error();
+        }
+        try {
+            IntPtr outTok = IntPtr.Zero;
+            bool ok = CreateAppContainerToken(argToken, ref caps, out outTok);
+            int err = ok ? 0 : Marshal.GetLastWin32Error();
+            int st = ok ? 0 : RtlGetLastNtStatus();
+            if (outTok != IntPtr.Zero) CloseHandle(outTok);
+            return String.Format(CultureInfo.InvariantCulture, "{0}:{1}:0x{2:X8}", ok, err, unchecked((uint)st));
+        } finally {
+            if (impToken != IntPtr.Zero) RevertToSelf();
+        }
+    }
+
+    private static string TryLuaDisableSid(IntPtr hostToken, string sidString, uint extraFlags, ref SecurityCapabilities caps) {
+        IntPtr rawSid = IntPtr.Zero, disableBuf = IntPtr.Zero, restricted = IntPtr.Zero;
+        try {
+            uint disableCount = 0;
+            if (!String.IsNullOrEmpty(sidString)) {
+                if (!ConvertStringSidToSidW(sidString, out rawSid))
+                    return "sidErr=" + Marshal.GetLastWin32Error();
+                var entry = new SidAndAttributes { sid = rawSid, attributes = 0 };
+                disableBuf = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SidAndAttributes)));
+                Marshal.StructureToPtr(entry, disableBuf, false);
+                disableCount = 1;
+            }
+            if (!CreateRestrictedToken(hostToken, 0x4 | extraFlags, disableCount, disableBuf, 0, IntPtr.Zero, 0, IntPtr.Zero, out restricted))
+                return "crtErr=" + Marshal.GetLastWin32Error();
+            return TryCreateLowBox(restricted, restricted, ref caps);
+        } finally {
+            if (restricted != IntPtr.Zero) CloseHandle(restricted);
+            if (disableBuf != IntPtr.Zero) Marshal.FreeHGlobal(disableBuf);
+            if (rawSid != IntPtr.Zero) LocalFree(rawSid);
+        }
+    }
+
+    private static string SummarizeTokenWellKnownGroups(IntPtr token) {
+        uint length = 0;
+        IntPtr buf = ReadTokenInformation(token, 2, out length); // TokenGroups
+        try {
+            int count = Marshal.ReadInt32(buf);
+            int stride = Marshal.SizeOf(typeof(SidAndAttributes));
+            int ptrSize = IntPtr.Size;
+            int firstOffset = ptrSize; // DWORD Count + alignment padding to pointer size
+            var items = new List<string>();
+            for (int i = 0; i < count && i < 64; i++) {
+                IntPtr sidPtr = Marshal.ReadIntPtr(buf, firstOffset + i * stride);
+                uint attrs = unchecked((uint)Marshal.ReadInt32(buf, firstOffset + i * stride + ptrSize));
+                string label = RedactSid(new SecurityIdentifier(sidPtr));
+                items.Add(String.Format(CultureInfo.InvariantCulture, "{0}:0x{1:X}", label, attrs));
+            }
+            return String.Join(",", items);
+        } finally {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
+
+    private static string InspectObjectOwnerAndDacl(string ntPath, bool isSymlink) {
+        IntPtr text = Marshal.StringToHGlobalUni(ntPath), unicode = IntPtr.Zero, handle = IntPtr.Zero;
+        try {
+            var value = new UnicodeString {
+                length = checked((ushort)(ntPath.Length * 2)),
+                maximumLength = checked((ushort)(ntPath.Length * 2 + 2)),
+                buffer = text
+            };
+            unicode = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UnicodeString)));
+            Marshal.StructureToPtr(value, unicode, false);
+            var attrs = new ObjectAttributes {
+                length = (uint)Marshal.SizeOf(typeof(ObjectAttributes)),
+                objectName = unicode
+            };
+            int st = isSymlink
+                ? NtOpenSymbolicLinkObject(out handle, 0x00020001, ref attrs)
+                : NtOpenDirectoryObject(out handle, 0x00020001, ref attrs);
+            if (st != 0) return String.Format(CultureInfo.InvariantCulture, "open=0x{0:X8}", unchecked((uint)st));
+            uint needed = 0;
+            GetKernelObjectSecurity(handle, 5, null, 0, out needed); // OWNER | DACL
+            if (needed < 20 || needed > 65536) return "sdSize=" + needed;
+            byte[] sdBytes = new byte[needed];
+            if (!GetKernelObjectSecurity(handle, 5, sdBytes, needed, out needed))
+                return "sdErr=" + Marshal.GetLastWin32Error();
+            var sd = new RawSecurityDescriptor(sdBytes, 0);
+            var parts = new List<string> { "owner=" + RedactSid(sd.Owner) };
+            if (sd.DiscretionaryAcl != null) {
+                for (int i = 0; i < sd.DiscretionaryAcl.Count && i < 16; i++) {
+                    var ace = sd.DiscretionaryAcl[i] as CommonAce;
+                    if (ace != null) {
+                        parts.Add(String.Format(
+                            CultureInfo.InvariantCulture,
+                            "{0}:{1}:0x{2:X8}:0x{3:X2}",
+                            ace.AceQualifier == AceQualifier.AccessAllowed ? "A" : "D",
+                            RedactSid(ace.SecurityIdentifier),
+                            unchecked((uint)ace.AccessMask),
+                            (byte)ace.AceFlags));
+                    }
+                }
+            }
+            return String.Join("|", parts);
+        } finally {
+            if (handle != IntPtr.Zero) CloseHandle(handle);
+            if (unicode != IntPtr.Zero) Marshal.FreeHGlobal(unicode);
+            Marshal.FreeHGlobal(text);
+        }
+    }
+
     public static string ProbeHostLowBox(string user, string domain, SecureString password) {
         IntPtr pkgSid = IntPtr.Zero;
         if (!ConvertStringSidToSidW("S-1-15-2-1-2-3-4-5-6-7", out pkgSid))
             return "sid_err=" + Marshal.GetLastWin32Error();
         try {
             var caps = new SecurityCapabilities { AppContainerSid = pkgSid, Capabilities = IntPtr.Zero, CapabilityCount = 0, Reserved = 0 };
-            IntPtr out1 = IntPtr.Zero;
-            bool ok1 = CreateAppContainerToken(IntPtr.Zero, ref caps, out out1);
-            int err1 = ok1 ? 0 : Marshal.GetLastWin32Error();
-            if (out1 != IntPtr.Zero) CloseHandle(out1);
+            var rows = new List<string>();
+            rows.Add("host_null=" + TryCreateLowBox(IntPtr.Zero, IntPtr.Zero, ref caps));
 
-            int logonErr = 0, err2 = -1, errImpFix = -1, stImpFix = 0;
-            bool ok2 = false, okImpFix = false;
-            IntPtr userToken = IntPtr.Zero;
+            IntPtr userToken = IntPtr.Zero, hostToken = IntPtr.Zero, luaToken = IntPtr.Zero;
             IntPtr clear = Marshal.SecureStringToGlobalAllocUnicode(password);
             try {
-                if (LogonUserW(user, domain, clear, 2, 0, out userToken)) {
-                    IntPtr out2 = IntPtr.Zero;
-                    ok2 = CreateAppContainerToken(userToken, ref caps, out out2);
-                    err2 = ok2 ? 0 : Marshal.GetLastWin32Error();
-                    if (out2 != IntPtr.Zero) CloseHandle(out2);
+                bool haveHost = OpenProcessToken(GetCurrentProcess(), 0x000F01FF, out hostToken);
+                bool haveLua = haveHost && CreateRestrictedToken(hostToken, 0x4, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out luaToken);
+                bool haveFix = LogonUserW(user, domain, clear, 2, 0, out userToken);
+                int logonErr = haveFix ? 0 : Marshal.GetLastWin32Error();
 
-                    if (ImpersonateLoggedOnUser(userToken)) {
-                        try {
-                            IntPtr outImp = IntPtr.Zero;
-                            okImpFix = CreateAppContainerToken(userToken, ref caps, out outImp);
-                            errImpFix = okImpFix ? 0 : Marshal.GetLastWin32Error();
-                            stImpFix = okImpFix ? 0 : RtlGetLastNtStatus();
-                            if (outImp != IntPtr.Zero) CloseHandle(outImp);
-                        } finally {
-                            RevertToSelf();
-                        }
-                    } else {
-                        errImpFix = -Marshal.GetLastWin32Error();
-                    }
-                } else {
-                    logonErr = Marshal.GetLastWin32Error();
+                if (haveHost) {
+                    rows.Add("hostSess=" + TokenDword(hostToken, 12));
+                    uint ulen = 0, llen = 0;
+                    IntPtr ubuf = ReadTokenInformation(hostToken, 1, out ulen);
+                    string hostUserSid = null;
+                    try { hostUserSid = new SecurityIdentifier(Marshal.ReadIntPtr(ubuf)).Value; } finally { Marshal.FreeHGlobal(ubuf); }
+                    IntPtr lbuf = ReadTokenInformation(hostToken, 28, out llen);
+                    string hostLogonSid = null;
+                    try {
+                        var lg = (TokenGroupsOne)Marshal.PtrToStructure(lbuf, typeof(TokenGroupsOne));
+                        if (lg.count >= 1) hostLogonSid = new SecurityIdentifier(lg.group.sid).Value;
+                    } finally { Marshal.FreeHGlobal(lbuf); }
+
+                    rows.Add("lua_on_lua=" + (haveLua ? TryCreateLowBox(luaToken, luaToken, ref caps) : "noLua"));
+                    rows.Add("lua_on_null=" + (haveLua ? TryCreateLowBox(luaToken, IntPtr.Zero, ref caps) : "noLua"));
+                    rows.Add("lua_no_user=" + TryLuaDisableSid(hostToken, hostUserSid, 0, ref caps));
+                    rows.Add("lua_no_logon=" + TryLuaDisableSid(hostToken, hostLogonSid, 0, ref caps));
+                    rows.Add("lua_no_console=" + TryLuaDisableSid(hostToken, "S-1-2-1", 0, ref caps));
+                    rows.Add("lua_no_interactive=" + TryLuaDisableSid(hostToken, "S-1-5-4", 0, ref caps));
+                    rows.Add("lua_no_local=" + TryLuaDisableSid(hostToken, "S-1-2-0", 0, ref caps));
+                    rows.Add("lua_no_users=" + TryLuaDisableSid(hostToken, "S-1-5-32-545", 0, ref caps));
+                    rows.Add("lua_no_auth=" + TryLuaDisableSid(hostToken, "S-1-5-11", 0, ref caps));
+                    rows.Add("lua_no_everyone=" + TryLuaDisableSid(hostToken, "S-1-1-0", 0, ref caps));
+                    rows.Add("lua_no_privs=" + TryLuaDisableSid(hostToken, null, 0x1, ref caps));
+                    rows.Add("lua_groups=" + (haveLua ? SummarizeTokenWellKnownGroups(luaToken) : "noLua"));
                 }
+                if (haveFix) {
+                    rows.Add("fixSess=" + TokenDword(userToken, 12));
+                    rows.Add("host_on_fix=" + TryCreateLowBox(IntPtr.Zero, userToken, ref caps));
+                    rows.Add("fix_on_fix=" + TryCreateLowBox(userToken, userToken, ref caps));
+                    rows.Add("fix_on_null=" + TryCreateLowBox(userToken, IntPtr.Zero, ref caps));
+                    if (haveLua) {
+                        rows.Add("lua_on_fix=" + TryCreateLowBox(luaToken, userToken, ref caps));
+                        rows.Add("fix_on_lua=" + TryCreateLowBox(userToken, luaToken, ref caps));
+                    }
+                    rows.Add("fix_groups=" + SummarizeTokenWellKnownGroups(userToken));
+                } else {
+                    rows.Add("logonErr=" + logonErr);
+                }
+
+                uint sess = CurrentInteractiveSession();
+                string sp = "\\Sessions\\" + sess.ToString(CultureInfo.InvariantCulture);
+                rows.Add("sd_sess=" + InspectObjectOwnerAndDacl(sp, false));
+                rows.Add("sd_win=" + InspectObjectOwnerAndDacl(sp + "\\Windows", false));
+                rows.Add("sd_ac=" + InspectObjectOwnerAndDacl(sp + "\\AppContainerNamedObjects", false));
+                rows.Add("sd_bno=" + InspectObjectOwnerAndDacl(sp + "\\BaseNamedObjects", false));
+                rows.Add("sd_bnolinks=" + InspectObjectOwnerAndDacl("\\Sessions\\BNOLINKS", false));
+                rows.Add("sd_bnolinks_s=" + InspectObjectOwnerAndDacl("\\Sessions\\BNOLINKS\\" + sess.ToString(CultureInfo.InvariantCulture), true));
+                rows.Add("sd_bno_global=" + InspectObjectOwnerAndDacl(sp + "\\BaseNamedObjects\\Global", true));
+                rows.Add("sd_bno_local=" + InspectObjectOwnerAndDacl(sp + "\\BaseNamedObjects\\Local", true));
+                rows.Add("sd_bno_session=" + InspectObjectOwnerAndDacl(sp + "\\BaseNamedObjects\\Session", true));
             } finally {
                 Marshal.ZeroFreeGlobalAllocUnicode(clear);
                 if (userToken != IntPtr.Zero) CloseHandle(userToken);
-            }
-
-            bool okLua = false;
-            int errLua = -1, stLua = 0;
-            IntPtr hostToken = IntPtr.Zero, luaToken = IntPtr.Zero;
-            try {
-                if (OpenProcessToken(GetCurrentProcess(), 0x000F01FF, out hostToken) &&
-                    CreateRestrictedToken(hostToken, 0x4, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out luaToken)) {
-                    if (ImpersonateLoggedOnUser(luaToken)) {
-                        try {
-                            IntPtr outLua = IntPtr.Zero;
-                            okLua = CreateAppContainerToken(luaToken, ref caps, out outLua);
-                            errLua = okLua ? 0 : Marshal.GetLastWin32Error();
-                            stLua = okLua ? 0 : RtlGetLastNtStatus();
-                            if (outLua != IntPtr.Zero) CloseHandle(outLua);
-                        } finally {
-                            RevertToSelf();
-                        }
-                    } else {
-                        errLua = -Marshal.GetLastWin32Error();
-                    }
-                } else {
-                    errLua = -Marshal.GetLastWin32Error();
-                }
-            } finally {
                 if (luaToken != IntPtr.Zero) CloseHandle(luaToken);
                 if (hostToken != IntPtr.Zero) CloseHandle(hostToken);
             }
-
-            return String.Format(
-                CultureInfo.InvariantCulture,
-                "host_null={0}:{1};logon_user={2}:{3}:logonErr={4};imp_fixture={5}:{6}:0x{7:X8};imp_lua_host={8}:{9}:0x{10:X8}",
-                ok1, err1, ok2, err2, logonErr, okImpFix, errImpFix, unchecked((uint)stImpFix), okLua, errLua, unchecked((uint)stLua));
+            return String.Join("; ", rows);
         } finally {
             LocalFree(pkgSid);
         }
