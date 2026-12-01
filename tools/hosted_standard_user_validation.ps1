@@ -727,10 +727,13 @@ public static class ArubaDistributionFixtureLogon {
         // - logon SID: 0x0002000F:flags=0x00 + 0x10000000:flags=0x0B (InheritOnly)
         public const int AccessMask = 0x0002000F;
         public const int DirectoryAllAccessMask = 0x000F000F;
-        public const int FileAllAccessMask = 0x001F01FF;
+        // Mirrors Windows basesrv.dll native NPFS AppContainerNamedObjects DACL entries:
+        // - interactive user SID: 0x001F0006:flags=0x00 + 0x10000000:flags=0x0B
+        // - logon SID: 0x00120006:flags=0x00 + 0x10000000:flags=0x0B
+        public const int NamedPipeUserAccessMask = 0x001F0006;
+        public const int NamedPipeLogonAccessMask = 0x00120006;
         public const int InheritAllAccessMask = 0x10000000;
         public const AceFlags InheritOnlyAllFlags = AceFlags.ObjectInherit | AceFlags.ContainerInherit | AceFlags.InheritOnly;
-        public const AceFlags ContainerObjectInheritFlags = AceFlags.ObjectInherit | AceFlags.ContainerInherit;
         // Read/traverse-only mask for \Sessions\<N> root directory.
         public const int ReadTraverseAccessMask = 0x00020003;
 
@@ -874,7 +877,7 @@ public static class ArubaDistributionFixtureLogon {
     }
 
     public static NamespaceLease OpenNamedPipeAppContainerLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "NamedPipe\\AppContainerNamedObjects", NamespaceLease.FileAllAccessMask, NamespaceLease.FileAllAccessMask, false, NamespaceLease.ContainerObjectInheritFlags);
+        return new NamespaceLease(fixtureSid, "NamedPipe\\AppContainerNamedObjects", NamespaceLease.NamedPipeUserAccessMask, NamespaceLease.NamedPipeLogonAccessMask, true, AceFlags.None);
     }
 
     public sealed class DesktopLease : IDisposable {
@@ -1177,83 +1180,6 @@ public static class ArubaDistributionFixtureLogon {
         $hostLowBoxProbe = [ArubaDistributionFixtureLogon]::ProbeHostLowBox($name, $env:COMPUTERNAME, $password)
     } catch {
         $hostLowBoxProbe = 'err:' + $_.Exception.GetType().Name
-    }
-    if ($hostLowBoxProbe -notmatch 'fix_on_fix=True:0:') {
-        try {
-            $cdbExe = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
-            $cscExe = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-            if ((Test-Path -LiteralPath $cdbExe -PathType Leaf) -and (Test-Path -LiteralPath $cscExe -PathType Leaf)) {
-                $probeCs = Join-Path $root 'lowbox_probe.cs'
-                $probeExe = Join-Path $root 'lowbox_probe.exe'
-                $cdbScript = Join-Path $root 'cdb_cmds.txt'
-                $cdbLog = Join-Path $resultDirectory 'cdb_trace.txt'
-                @'
-using System;
-using System.Runtime.InteropServices;
-static class Probe {
-    [StructLayout(LayoutKind.Sequential)]
-    struct SecCaps { public IntPtr sid, caps; public uint count, res; }
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern bool ConvertStringSidToSidW(string s, out IntPtr sid);
-    [DllImport("kernelbase.dll", SetLastError = true)]
-    static extern bool CreateAppContainerToken(IntPtr tok, ref SecCaps caps, out IntPtr outTok);
-    [DllImport("kernel32.dll")]
-    static extern bool CloseHandle(IntPtr h);
-    static int Main() {
-        IntPtr sid;
-        if (!ConvertStringSidToSidW("S-1-15-2-1-2-3-4-5-6-7", out sid)) return 2;
-        var caps = new SecCaps { sid = sid };
-        IntPtr tok;
-        bool ok = CreateAppContainerToken(IntPtr.Zero, ref caps, out tok);
-        int err = ok ? 0 : Marshal.GetLastWin32Error();
-        if (tok != IntPtr.Zero) CloseHandle(tok);
-        Console.WriteLine("PROBE_RESULT=" + ok + ":" + err);
-        return ok ? 0 : 1;
-    }
-}
-'@ | Set-Content -LiteralPath $probeCs -Encoding ascii
-                & $cscExe /nologo /platform:x64 ("/out:" + $probeExe) $probeCs | Out-Null
-                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $probeExe -PathType Leaf)) {
-                    @'
-bu kernelbase!CreateAppContainerToken "bp /1 ntdll!NtCreateFile; g"
-g
-r rdx, r8
-dq @r8 L4
-dS poi(@r8+0x10)
-.if (poi(@r8+0x8) != 0) { !handle poi(@r8+0x8) f }
-dq @rsp L10
-q
-'@ | Set-Content -LiteralPath $cdbScript -Encoding ascii
-                    $traceLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lowbox_trace')
-                    $childLaunches += $traceLaunch
-                    $cdbArgs = ('-G -logo "' + $cdbLog + '" -cf "' + $cdbScript + '" "' + $probeExe + '"')
-                    $cdbExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
-                        $cdbExe, $cdbArgs, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
-                        $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $namedPipeAppContainerLease, $sid, $traceLaunch, 60000)
-                    if (Test-Path -LiteralPath $cdbLog -PathType Leaf) {
-                        $rawLines = @(Get-Content -LiteralPath $cdbLog -Encoding utf8 -ErrorAction SilentlyContinue)
-                        $filtered = @($rawLines | Select-Object -Last 80 | ForEach-Object {
-                            $line = $_ -replace [regex]::Escape($name), '<user>'
-                            $line = $line -replace [regex]::Escape($env:COMPUTERNAME), '<host>'
-                            $line = $line -replace 'S-1-5-21-[0-9-]+', '<user_sid>'
-                            $line = $line -replace 'S-1-5-5-[0-9-]+', '<logon_sid>'
-                            $line
-                        })
-                        $cdbLowBoxTrace = @{
-                            exit_code = [uint32]$cdbExit
-                            total_lines = $rawLines.Count
-                            filtered_lines = $filtered
-                        }
-                    } else {
-                        $cdbLowBoxTrace = @{ exit_code = [uint32]$cdbExit; error = 'no_log_file' }
-                    }
-                } else {
-                    $cdbLowBoxTrace = @{ error = 'csc_failed_' + $LASTEXITCODE }
-                }
-            }
-        } catch {
-            $cdbLowBoxTrace = @{ error = $_.Exception.GetType().Name + ':' + $_.Exception.Message }
-        }
     }
     $mainLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lifecycle')
     $childLaunches += $mainLaunch

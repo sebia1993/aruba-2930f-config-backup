@@ -2349,12 +2349,48 @@ class Trial:
         shortcut_path = str(self.shortcut).replace("'", "''")
         link = powershell(
             "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
-            f"$l = (New-Object -ComObject WScript.Shell).CreateShortcut('{shortcut_path}'); "
-            "@{ target=$l.TargetPath; arguments=$l.Arguments; workingDirectory=$l.WorkingDirectory } | ConvertTo-Json -Compress"
+            "Add-Type -TypeDefinition @'\n"
+            "using System;\n"
+            "using System.Runtime.InteropServices;\n"
+            "using System.Runtime.InteropServices.ComTypes;\n"
+            "using System.Text;\n"
+            '[ComImport, Guid("00021401-0000-0000-C000-000000000046")]\n'
+            "public class ShellLinkCom {}\n"
+            '[ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]\n'
+            "public interface IShellLinkW {\n"
+            "    void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cch, IntPtr pfd, uint fFlags);\n"
+            "    void GetIDList(out IntPtr ppidl);\n"
+            "    void SetIDList(IntPtr pidl);\n"
+            "    void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cch);\n"
+            "    void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);\n"
+            "    void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cch);\n"
+            "    void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);\n"
+            "    void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cch);\n"
+            "}\n"
+            "public static class ShortcutReader {\n"
+            "    public static string[] Read(string path) {\n"
+            "        var link = (IShellLinkW)new ShellLinkCom();\n"
+            "        try {\n"
+            "            ((IPersistFile)link).Load(path, 0);\n"
+            "            var target = new StringBuilder(1024);\n"
+            "            var workdir = new StringBuilder(1024);\n"
+            "            var args = new StringBuilder(1024);\n"
+            "            link.GetPath(target, target.Capacity, IntPtr.Zero, 0);\n"
+            "            link.GetWorkingDirectory(workdir, workdir.Capacity);\n"
+            "            link.GetArguments(args, args.Capacity);\n"
+            "            return new[] { target.ToString(), args.ToString(), workdir.ToString() };\n"
+            "        } finally { Marshal.ReleaseComObject(link); }\n"
+            "    }\n"
+            "}\n"
+            "'@\n"
+            f"$r = [ShortcutReader]::Read('{shortcut_path}'); "
+            "@{ target=$r[0]; arguments=$r[1]; workingDirectory=$r[2] } | ConvertTo-Json -Compress"
         )
         if (
-            not self.application.samefile(link["target"])
-            or link["arguments"]
+            not link.get("target")
+            or not link.get("workingDirectory")
+            or not self.application.samefile(link["target"])
+            or link.get("arguments")
             or not self.install.samefile(link["workingDirectory"])
         ):
             raise RuntimeError(
