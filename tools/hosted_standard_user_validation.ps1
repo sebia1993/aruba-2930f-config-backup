@@ -61,6 +61,9 @@ $restrictedNamespaceLeaseError = $null
 $dosDevicesNamespaceLease = $null
 $dosDevicesNamespaceAclRestored = $false
 $dosDevicesNamespaceLeaseError = $null
+$namedPipeAppContainerLease = $null
+$namedPipeAppContainerAclRestored = $false
+$namedPipeAppContainerLeaseError = $null
 $edgeTraceSource = 'Aruba2930FEdgeStop-' + [guid]::NewGuid().ToString('N')
 $edgeTraceRegistered = $false
 $edgeTraceError = $null
@@ -228,6 +231,15 @@ public static class ArubaDistributionFixtureLogon {
     [DllImport("ntdll.dll", ExactSpelling = true)]
     private static extern int RtlGetLastNtStatus();
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoStatusBlock {
+        public IntPtr statusOrPointer;
+        public IntPtr information;
+    }
+    [DllImport("ntdll.dll", ExactSpelling = true)]
+    private static extern int NtOpenFile(
+        out IntPtr fileHandle, uint desiredAccess, ref ObjectAttributes attributes,
+        out IoStatusBlock ioStatus, uint shareAccess, uint openOptions);
     [DllImport("ntdll.dll", ExactSpelling = true)]
     private static extern int NtOpenSymbolicLinkObject(out IntPtr handle, uint access, ref ObjectAttributes attributes);
     [DllImport("advapi32.dll", SetLastError = true)]
@@ -389,6 +401,7 @@ public static class ArubaDistributionFixtureLogon {
                     rows.Add("lua_low=" + TryLuaVariant(hostToken, null, 0, "S-1-16-4096", ref caps));
                     rows.Add("lua_no_user_and_logon=" + TryLuaVariant(hostToken, new[] { hostUserSid, hostLogonSid }, 0, null, ref caps));
                     if (haveFix) {
+                        rows.Add("fix_on_fix=" + TryCreateLowBox(userToken, userToken, ref caps));
                         // Also test lua_medium impersonating while creating LowBox on userToken
                         IntPtr luaMed = IntPtr.Zero, ilSid = IntPtr.Zero, ilBuf = IntPtr.Zero;
                         try {
@@ -600,7 +613,9 @@ public static class ArubaDistributionFixtureLogon {
     private static IntPtr OpenSessionNamespace(uint session, string relativeDirectory) {
         if (session == 0 || session == UInt32.MaxValue)
             throw new InvalidOperationException("Invalid fixture namespace session");
-        if (relativeDirectory != "" &&
+        bool isNamedPipe = relativeDirectory == "NamedPipe\\AppContainerNamedObjects";
+        if (!isNamedPipe &&
+            relativeDirectory != "" &&
             relativeDirectory != "BaseNamedObjects" &&
             relativeDirectory != "BaseNamedObjects\\Restricted" &&
             relativeDirectory != "AppContainerNamedObjects" &&
@@ -609,9 +624,11 @@ public static class ArubaDistributionFixtureLogon {
             throw new ArgumentException("Unsupported session namespace directory");
         // The path is derived only from the verified current session and a fixed
         // allowlist. There is no caller-supplied path, Global fallback, or creation route.
-        string name = relativeDirectory.Length == 0
-            ? "\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture)
-            : "\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture) + "\\" + relativeDirectory;
+        string name = isNamedPipe
+            ? "\\Device\\NamedPipe\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture) + "\\AppContainerNamedObjects"
+            : (relativeDirectory.Length == 0
+                ? "\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture)
+                : "\\Sessions\\" + session.ToString(CultureInfo.InvariantCulture) + "\\" + relativeDirectory);
         IntPtr text = Marshal.StringToHGlobalUni(name), unicode = IntPtr.Zero;
         try {
             var value = new UnicodeString();
@@ -623,13 +640,19 @@ public static class ArubaDistributionFixtureLogon {
             var attributes = new ObjectAttributes();
             attributes.length = (uint)Marshal.SizeOf(typeof(ObjectAttributes));
             attributes.objectName = unicode;
-            // RootDirectory and Attributes remain zero: exact absolute name,
-            // no case-insensitive lookup and no inherited handle.
+            attributes.attributes = isNamedPipe ? 0x40u : 0u; // OBJ_CASE_INSENSITIVE for NPFS only
             IntPtr handle;
-            int status = NtOpenDirectoryObject(out handle, 0x00060000, ref attributes); // READ_CONTROL | WRITE_DAC
+            int status;
+            if (isNamedPipe) {
+                IoStatusBlock ioStatus;
+                status = NtOpenFile(out handle, 0x00060000, ref attributes, out ioStatus, 7, 0); // READ_CONTROL | WRITE_DAC
+            } else {
+                status = NtOpenDirectoryObject(out handle, 0x00060000, ref attributes); // READ_CONTROL | WRITE_DAC
+            }
             if (status != 0) {
                 if (handle != IntPtr.Zero) CloseHandle(handle);
-                throw new Win32Exception(unchecked((int)RtlNtStatusToDosError(status)), "Cannot open the current session namespace DACL");
+                throw new Win32Exception(unchecked((int)RtlNtStatusToDosError(status)),
+                    String.Format(CultureInfo.InvariantCulture, "Cannot open {0} DACL (0x{1:X8})", name, unchecked((uint)status)));
             }
             if (handle == IntPtr.Zero) throw new InvalidOperationException("Session namespace handle is invalid");
             return handle;
@@ -690,6 +713,7 @@ public static class ArubaDistributionFixtureLogon {
         private readonly int fixtureUserMask;
         private readonly int leaseAccessMask;
         private readonly bool grantInheritAll;
+        private readonly AceFlags baseAceFlags;
         private bool changed;
         public uint SessionId { get; private set; }
         public string DirectoryName { get; private set; }
@@ -703,8 +727,10 @@ public static class ArubaDistributionFixtureLogon {
         // - logon SID: 0x0002000F:flags=0x00 + 0x10000000:flags=0x0B (InheritOnly)
         public const int AccessMask = 0x0002000F;
         public const int DirectoryAllAccessMask = 0x000F000F;
+        public const int FileAllAccessMask = 0x001F01FF;
         public const int InheritAllAccessMask = 0x10000000;
         public const AceFlags InheritOnlyAllFlags = AceFlags.ObjectInherit | AceFlags.ContainerInherit | AceFlags.InheritOnly;
+        public const AceFlags ContainerObjectInheritFlags = AceFlags.ObjectInherit | AceFlags.ContainerInherit;
         // Read/traverse-only mask for \Sessions\<N> root directory.
         public const int ReadTraverseAccessMask = 0x00020003;
 
@@ -752,15 +778,18 @@ public static class ArubaDistributionFixtureLogon {
             return rows.ToArray();
         }
 
-        internal NamespaceLease(string sid, string relativeDirectory, int userMask, int logonMask, bool inheritAll) {
+        internal NamespaceLease(string sid, string relativeDirectory, int userMask, int logonMask, bool inheritAll, AceFlags baseFlags) {
             fixtureSid = new SecurityIdentifier(sid);
             fixtureUserMask = userMask;
             leaseAccessMask = logonMask;
             grantInheritAll = inheritAll;
+            baseAceFlags = baseFlags;
             SessionId = CurrentInteractiveSession();
-            DirectoryName = relativeDirectory.Length == 0
-                ? "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture)
-                : "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture) + "\\" + relativeDirectory;
+            DirectoryName = relativeDirectory == "NamedPipe\\AppContainerNamedObjects"
+                ? "\\Device\\NamedPipe\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture) + "\\AppContainerNamedObjects"
+                : (relativeDirectory.Length == 0
+                    ? "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture)
+                    : "\\Sessions\\" + SessionId.ToString(CultureInfo.InvariantCulture) + "\\" + relativeDirectory);
             directory = OpenSessionNamespace(SessionId, relativeDirectory);
             try {
                 original = ReadNamespaceDacl(directory);
@@ -776,7 +805,7 @@ public static class ArubaDistributionFixtureLogon {
         }
 
         private byte[] WithLeaseAces(byte[] baseline, SecurityIdentifier sid, int mask) {
-            byte[] updated = WithFixtureAce(baseline, sid, mask, AceFlags.None);
+            byte[] updated = WithFixtureAce(baseline, sid, mask, baseAceFlags);
             if (grantInheritAll) {
                 updated = WithFixtureAce(updated, sid, InheritAllAccessMask, InheritOnlyAllFlags);
             }
@@ -821,27 +850,31 @@ public static class ArubaDistributionFixtureLogon {
     }
 
     public static NamespaceLease OpenSessionRootLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "", NamespaceLease.ReadTraverseAccessMask, NamespaceLease.ReadTraverseAccessMask, false);
+        return new NamespaceLease(fixtureSid, "", NamespaceLease.ReadTraverseAccessMask, NamespaceLease.ReadTraverseAccessMask, false, AceFlags.None);
     }
 
     public static NamespaceLease OpenNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "BaseNamedObjects", NamespaceLease.DirectoryAllAccessMask, NamespaceLease.AccessMask, true);
+        return new NamespaceLease(fixtureSid, "BaseNamedObjects", NamespaceLease.DirectoryAllAccessMask, NamespaceLease.AccessMask, true, AceFlags.None);
     }
 
     public static NamespaceLease OpenRestrictedNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "BaseNamedObjects\\Restricted", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false);
+        return new NamespaceLease(fixtureSid, "BaseNamedObjects\\Restricted", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false, AceFlags.None);
     }
 
     public static NamespaceLease OpenAppContainerNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "AppContainerNamedObjects", NamespaceLease.DirectoryAllAccessMask, NamespaceLease.AccessMask, true);
+        return new NamespaceLease(fixtureSid, "AppContainerNamedObjects", NamespaceLease.DirectoryAllAccessMask, NamespaceLease.AccessMask, true, AceFlags.None);
     }
 
     public static NamespaceLease OpenWindowStationsNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "Windows\\WindowStations", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false);
+        return new NamespaceLease(fixtureSid, "Windows\\WindowStations", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false, AceFlags.None);
     }
 
     public static NamespaceLease OpenDosDevicesNamespaceLease(string fixtureSid) {
-        return new NamespaceLease(fixtureSid, "DosDevices", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false);
+        return new NamespaceLease(fixtureSid, "DosDevices", NamespaceLease.AccessMask, NamespaceLease.AccessMask, false, AceFlags.None);
+    }
+
+    public static NamespaceLease OpenNamedPipeAppContainerLease(string fixtureSid) {
+        return new NamespaceLease(fixtureSid, "NamedPipe\\AppContainerNamedObjects", NamespaceLease.FileAllAccessMask, NamespaceLease.FileAllAccessMask, false, NamespaceLease.ContainerObjectInheritFlags);
     }
 
     public sealed class DesktopLease : IDisposable {
@@ -957,6 +990,7 @@ public static class ArubaDistributionFixtureLogon {
                            DesktopLease gui, NamespaceLease space, NamespaceLease appContainerSpace,
                            NamespaceLease windowStationsSpace, NamespaceLease sessionRootSpace,
                            NamespaceLease restrictedSpace, NamespaceLease dosDevicesSpace,
+                           NamespaceLease namedPipeSpace,
                            string fixtureSid, ChildLaunchEvidence evidence, uint timeout) {
         if (gui == null || space == null || appContainerSpace == null || windowStationsSpace == null ||
             evidence == null || CurrentInteractiveSession() != space.SessionId ||
@@ -964,7 +998,8 @@ public static class ArubaDistributionFixtureLogon {
             windowStationsSpace.SessionId != space.SessionId ||
             (sessionRootSpace != null && sessionRootSpace.SessionId != space.SessionId) ||
             (restrictedSpace != null && restrictedSpace.SessionId != space.SessionId) ||
-            (dosDevicesSpace != null && dosDevicesSpace.SessionId != space.SessionId))
+            (dosDevicesSpace != null && dosDevicesSpace.SessionId != space.SessionId) ||
+            (namedPipeSpace != null && namedPipeSpace.SessionId != space.SessionId))
             throw new InvalidOperationException("Active fixture object leases are required before logon");
         var startup = new StartupInfo();
         startup.cb = (uint)Marshal.SizeOf(typeof(StartupInfo));
@@ -993,6 +1028,9 @@ public static class ArubaDistributionFixtureLogon {
             }
             if (dosDevicesSpace != null && dosDevicesSpace.Granted) {
                 dosDevicesSpace.AddLogonSid(logonSid);
+            }
+            if (namedPipeSpace != null && namedPipeSpace.Granted) {
+                namedPipeSpace.AddLogonSid(logonSid);
             }
             space.AddLogonSid(logonSid);
             evidence.NamespaceLogonAccessGranted = true;
@@ -1107,6 +1145,16 @@ public static class ArubaDistributionFixtureLogon {
         }
     }
     try {
+        $namedPipeAppContainerLease = [ArubaDistributionFixtureLogon]::OpenNamedPipeAppContainerLease($sid)
+        $namedPipeAppContainerLease.Apply()
+    } catch {
+        $namedPipeAppContainerLeaseError = $_.Exception.GetType().Name + ':' + $_.Exception.Message
+        if ($null -ne $namedPipeAppContainerLease) {
+            try { $namedPipeAppContainerLease.Dispose() } catch { }
+            $namedPipeAppContainerLease = $null
+        }
+    }
+    try {
         Register-CimIndicationEvent -Query "SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName = 'msedge.exe'" `
             -SourceIdentifier $edgeTraceSource -ErrorAction Stop | Out-Null
         $edgeTraceRegistered = $true
@@ -1130,15 +1178,16 @@ public static class ArubaDistributionFixtureLogon {
     } catch {
         $hostLowBoxProbe = 'err:' + $_.Exception.GetType().Name
     }
-    try {
-        $cdbExe = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
-        $cscExe = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-        if ((Test-Path -LiteralPath $cdbExe -PathType Leaf) -and (Test-Path -LiteralPath $cscExe -PathType Leaf)) {
-            $probeCs = Join-Path $root 'lowbox_probe.cs'
-            $probeExe = Join-Path $root 'lowbox_probe.exe'
-            $cdbScript = Join-Path $root 'cdb_cmds.txt'
-            $cdbLog = Join-Path $resultDirectory 'cdb_trace.txt'
-            @'
+    if ($hostLowBoxProbe -notmatch 'fix_on_fix=True:0:') {
+        try {
+            $cdbExe = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+            $cscExe = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+            if ((Test-Path -LiteralPath $cdbExe -PathType Leaf) -and (Test-Path -LiteralPath $cscExe -PathType Leaf)) {
+                $probeCs = Join-Path $root 'lowbox_probe.cs'
+                $probeExe = Join-Path $root 'lowbox_probe.exe'
+                $cdbScript = Join-Path $root 'cdb_cmds.txt'
+                $cdbLog = Join-Path $resultDirectory 'cdb_trace.txt'
+                @'
 using System;
 using System.Runtime.InteropServices;
 static class Probe {
@@ -1163,47 +1212,56 @@ static class Probe {
     }
 }
 '@ | Set-Content -LiteralPath $probeCs -Encoding ascii
-            & $cscExe /nologo /platform:x64 ("/out:" + $probeExe) $probeCs | Out-Null
-            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $probeExe -PathType Leaf)) {
-                "bu kernelbase!CreateAppContainerToken `"wt -l 5 -oR; q`"`r`ng`r`n" | Set-Content -LiteralPath $cdbScript -Encoding ascii
-                $traceLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lowbox_trace')
-                $childLaunches += $traceLaunch
-                $cdbArgs = ('-G -logo "' + $cdbLog + '" -cf "' + $cdbScript + '" "' + $probeExe + '"')
-                $cdbExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
-                    $cdbExe, $cdbArgs, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
-                    $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $sid, $traceLaunch, 60000)
-                if (Test-Path -LiteralPath $cdbLog -PathType Leaf) {
-                    $rawLines = @(Get-Content -LiteralPath $cdbLog -Encoding utf8 -ErrorAction SilentlyContinue)
-                    $filtered = @($rawLines | Where-Object {
-                        ($_ -match 'ntdll!Nt|ntdll!Zw|ntdll!Csr|KERNELBASE!Base|KERNELBASE!Create|KERNELBASE!App|KERNELBASE!Open|rpcrt4!|RPCRT4!|sechost!|advapi32!|userenv!|c0000022|C0000022|PROBE_RESULT|instructions were executed') -and
-                        ($_ -notmatch 'RtlpFc|RtlDebugAllocate|RtlpAllocate|RtlIntegerToUnicode|RtlpValidateHeap|RtlEnterCriticalSection|RtlLeaveCriticalSection|_security_check_cookie|memset|memcpy')
-                    } | Select-Object -Last 300 | ForEach-Object {
-                        $line = $_ -replace [regex]::Escape($name), '<user>'
-                        $line = $line -replace [regex]::Escape($env:COMPUTERNAME), '<host>'
-                        $line = $line -replace 'S-1-5-21-[0-9-]+', '<user_sid>'
-                        $line = $line -replace 'S-1-5-5-[0-9-]+', '<logon_sid>'
-                        $line
-                    })
-                    $cdbLowBoxTrace = @{
-                        exit_code = [uint32]$cdbExit
-                        total_lines = $rawLines.Count
-                        filtered_lines = $filtered
+                & $cscExe /nologo /platform:x64 ("/out:" + $probeExe) $probeCs | Out-Null
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $probeExe -PathType Leaf)) {
+                    $cdbStep1 = Join-Path $root 'cdb_step1.txt'
+                    $cdbNcf = Join-Path $root 'cdb_ncf.txt'
+                    @'
+r rdx, r8
+dq @r8 L3
+dS poi(@r8+0x10)
+gu
+r eax
+q
+'@ | Set-Content -LiteralPath $cdbNcf -Encoding ascii
+                    ('bp ntdll!NtCreateFile "$$><' + $cdbNcf + '"' + "`r`ng`r`n") | Set-Content -LiteralPath $cdbStep1 -Encoding ascii
+                    ('bu kernelbase!CreateAppContainerToken "$$><' + $cdbStep1 + '"' + "`r`ng`r`n") | Set-Content -LiteralPath $cdbScript -Encoding ascii
+                    $traceLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lowbox_trace')
+                    $childLaunches += $traceLaunch
+                    $cdbArgs = ('-G -logo "' + $cdbLog + '" -cf "' + $cdbScript + '" "' + $probeExe + '"')
+                    $cdbExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
+                        $cdbExe, $cdbArgs, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
+                        $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $namedPipeAppContainerLease, $sid, $traceLaunch, 60000)
+                    if (Test-Path -LiteralPath $cdbLog -PathType Leaf) {
+                        $rawLines = @(Get-Content -LiteralPath $cdbLog -Encoding utf8 -ErrorAction SilentlyContinue)
+                        $filtered = @($rawLines | Select-Object -Last 80 | ForEach-Object {
+                            $line = $_ -replace [regex]::Escape($name), '<user>'
+                            $line = $line -replace [regex]::Escape($env:COMPUTERNAME), '<host>'
+                            $line = $line -replace 'S-1-5-21-[0-9-]+', '<user_sid>'
+                            $line = $line -replace 'S-1-5-5-[0-9-]+', '<logon_sid>'
+                            $line
+                        })
+                        $cdbLowBoxTrace = @{
+                            exit_code = [uint32]$cdbExit
+                            total_lines = $rawLines.Count
+                            filtered_lines = $filtered
+                        }
+                    } else {
+                        $cdbLowBoxTrace = @{ exit_code = [uint32]$cdbExit; error = 'no_log_file' }
                     }
                 } else {
-                    $cdbLowBoxTrace = @{ exit_code = [uint32]$cdbExit; error = 'no_log_file' }
+                    $cdbLowBoxTrace = @{ error = 'csc_failed_' + $LASTEXITCODE }
                 }
-            } else {
-                $cdbLowBoxTrace = @{ error = 'csc_failed_' + $LASTEXITCODE }
             }
+        } catch {
+            $cdbLowBoxTrace = @{ error = $_.Exception.GetType().Name + ':' + $_.Exception.Message }
         }
-    } catch {
-        $cdbLowBoxTrace = @{ error = $_.Exception.GetType().Name + ':' + $_.Exception.Message }
     }
     $mainLaunch = [ArubaDistributionFixtureLogon+ChildLaunchEvidence]::new('lifecycle')
     $childLaunches += $mainLaunch
     $exitCode = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
         $python, $commandArguments, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
-        $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $sid, $mainLaunch, [uint32]($TimeoutSeconds * 1000))
+        $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $namedPipeAppContainerLease, $sid, $mainLaunch, [uint32]($TimeoutSeconds * 1000))
     if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) {
         throw "No standard-user lifecycle evidence was produced (exit $exitCode)"
     }
@@ -1306,7 +1364,7 @@ static class Probe {
                 $childLaunches += $diagnosticLaunch
                 $diagnosticExit = [ArubaDistributionFixtureLogon]::Run($name, $env:COMPUTERNAME, $password,
                     $python, $diagnosticCommand, $root, $desktopLease, $namespaceLease, $appContainerNamespaceLease,
-                    $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $sid, $diagnosticLaunch, 90000)
+                    $windowStationsNamespaceLease, $sessionRootLease, $restrictedNamespaceLease, $dosDevicesNamespaceLease, $namedPipeAppContainerLease, $sid, $diagnosticLaunch, 90000)
                 if (Test-Path -LiteralPath $diagnosticReceipt -PathType Leaf) {
                     $hostDiagnostics = Get-Content -LiteralPath $diagnosticReceipt -Raw -Encoding utf8 |
                         ConvertFrom-Json -AsHashtable
@@ -1358,6 +1416,15 @@ static class Probe {
                 }
             }
         } catch { $processInspectionFailed = $true }
+    }
+    if ($null -ne $namedPipeAppContainerLease) {
+        try {
+            $namedPipeAppContainerLease.Dispose()
+            $namedPipeAppContainerAclRestored = $namedPipeAppContainerLease.Restored
+            if (!$namedPipeAppContainerAclRestored) { throw 'Original NamedPipe AppContainer DACL restoration was not verified.' }
+        } catch {
+            $hostFailure = (($hostFailure, $_.Exception.Message) | Where-Object { $_ }) -join '; '
+        }
     }
     if ($null -ne $dosDevicesNamespaceLease) {
         try {
@@ -1519,6 +1586,11 @@ static class Probe {
                             dosdevices_original_dacl_summary=@(if ($dosDevicesNamespaceLease) { $dosDevicesNamespaceLease.OriginalDaclSummary });
                             dosdevices_namespace_lease_error=$dosDevicesNamespaceLeaseError;
                             original_dosdevices_namespace_dacl_restored=$dosDevicesNamespaceAclRestored;
+                            namedpipe_appcontainer_directory=$(if ($namedPipeAppContainerLease) { $namedPipeAppContainerLease.DirectoryName } else { $null });
+                            namedpipe_appcontainer_access_granted=($null -ne $namedPipeAppContainerLease -and $namedPipeAppContainerLease.Granted);
+                            namedpipe_appcontainer_original_dacl_summary=@(if ($namedPipeAppContainerLease) { $namedPipeAppContainerLease.OriginalDaclSummary });
+                            namedpipe_appcontainer_lease_error=$namedPipeAppContainerLeaseError;
+                            original_namedpipe_appcontainer_dacl_restored=$namedPipeAppContainerAclRestored;
                             host_lowbox_probe=$hostLowBoxProbe;
                             cdb_lowbox_trace=$cdbLowBoxTrace;
                             edge_process_stop_trace_registered=$edgeTraceRegistered;
