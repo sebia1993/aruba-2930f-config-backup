@@ -193,8 +193,10 @@ class PingFileTests(unittest.TestCase):
         )
 
         def report(indices):
-            wb = load_workbook(BytesIO(general_excel(self.jobs, "a" * 32, {"indices": indices})))
+            job_id = "a" * 32
+            wb = load_workbook(BytesIO(general_excel(self.jobs, job_id, {"indices": indices})))
             self.addCleanup(wb.close)
+            self.assertEqual(wb["요약"]["B1"].value, job_id)
             return wb["장비별 결과"]
 
         full = report([0, 1])
@@ -238,8 +240,10 @@ class PingFileTests(unittest.TestCase):
         )
 
         def cells(indices):
-            wb = load_workbook(BytesIO(general_excel(self.jobs, "a" * 32, {"indices": indices})))
+            job_id = "a" * 32
+            wb = load_workbook(BytesIO(general_excel(self.jobs, job_id, {"indices": indices})))
             self.addCleanup(wb.close)
+            self.assertEqual(wb["요약"]["B1"].value, job_id)
             sheet = wb["장비별 결과"]
             return sheet["F2"].value, sheet["G2"].value
 
