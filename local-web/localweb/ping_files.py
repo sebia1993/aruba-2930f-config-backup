@@ -256,8 +256,8 @@ def general_excel(jobs, key, data):
         separate = result.get("inventoryRoleSessions", False)
         summaries = {}
         for row in chosen:
-            key = row["inventory_roles"][0] if separate else row["destination_ip"]
-            summaries[row["ip"], key] = _general_summary(row)
+            result_key = row["inventory_roles"][0] if separate else row["destination_ip"]
+            summaries[row["ip"], result_key] = _general_summary(row)
         if len(chosen) < result["total"] or result.get("parentRunId"):
             included_devices = {r["ip"] for r in chosen}
             inventory = [row for row in inventory if row["swIp"] in included_devices]
