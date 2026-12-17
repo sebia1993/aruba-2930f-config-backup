@@ -1,0 +1,91 @@
+name: Isolated Windows package checks for PR 135
+on:
+  push:
+    branches: [verify/isolated-packages-135]
+permissions:
+  contents: read
+jobs:
+  clean:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [desktop, web]
+    env:
+      FINAL_SHA: ab5df3ec7bdbb8b63b63690d204a45ff12e2b6f6
+      BASE_SHA: 9cff97524d20f171becebc0ee4381931bf204893
+      PIP_NO_CACHE_DIR: "1"
+      PYTHONNOUSERSITE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PYTHONUTF8: "1"
+      QT_QPA_PLATFORM: offscreen
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.14"
+          architecture: x64
+
+      - name: Build from exact public revisions with distinct empty caches
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          function Invoke-PortableBuild([string]$Name,[string]$Revision) {
+            $work = Join-Path $env:RUNNER_TEMP "source-$Name"
+            $out = Join-Path $env:RUNNER_TEMP "output-$Name"
+            $env:PYINSTALLER_CONFIG_DIR = Join-Path $env:RUNNER_TEMP "installer-$Name"
+            $env:PIP_CACHE_DIR = Join-Path $env:RUNNER_TEMP "pip-$Name"
+            $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP "local-$Name"
+            New-Item -ItemType Directory $work,$out,$env:LOCALAPPDATA | Out-Null
+            Push-Location $work
+            try {
+              git init --quiet
+              git -c credential.helper= fetch --no-tags --depth=1 https://github.com/sebia1993/aruba-2930f-config-backup.git $Revision
+              git checkout --quiet --detach FETCH_HEAD
+              if ((git rev-parse HEAD) -ne $Revision) { throw "Unexpected source" }
+              if ('${{ matrix.app }}' -eq 'desktop') {
+                ./build_windows.ps1 -PythonPath python -Version 0.11.0 -SkipValidation
+                $files = @(Get-ChildItem artifacts/release -Filter '*.zip')
+              } else {
+                python local-web/tools/build_release.py --output $out
+                $files = @(Get-ChildItem $out -Filter '*.zip')
+              }
+              if ($files.Count -ne 1) { throw "Expected one package" }
+              $file = $files[0]
+              $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              $sum = ([IO.Path]::ChangeExtension($file.FullName, '.sha256'))
+              if (((Get-Content $sum -Raw).Trim() -split '\s+')[0] -ne $hash) { throw "Hash mismatch" }
+              Write-Host "Verified $Revision $($file.Name) SHA256=$hash"
+              Expand-Archive -LiteralPath $file.FullName -DestinationPath (Join-Path $env:RUNNER_TEMP "app-$Name")
+            } finally { Pop-Location }
+          }
+          Invoke-PortableBuild 'new' $env:FINAL_SHA
+          Invoke-PortableBuild 'old' $env:BASE_SHA
+
+      - name: Exercise extracted baseline, candidate and restored baseline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PYTHONPATH = ''
+          $env:PYTHONHOME = ''
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'scratch-profile'
+          New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
+          Push-Location $env:LOCALAPPDATA
+          foreach ($name in 'old','new','old') {
+            $dir = Join-Path $env:RUNNER_TEMP "app-$name"
+            if ('${{ matrix.app }}' -eq 'desktop') {
+              $exe = Join-Path $dir 'Aruba2930FConfigBackup/Aruba2930FConfigBackup.exe'
+              $proc = Start-Process $exe -ArgumentList '--smoke-test' -PassThru -Wait
+              if ($proc.ExitCode -ne 0) { throw 'Desktop failed' }
+            } else {
+              $runtime = Join-Path $dir 'runtime/python.exe'
+              $file = Join-Path $dir 'server.py'
+              $result = & $runtime -B -X utf8 $file --smoke-test
+              if (($result | ConvertFrom-Json).ok -ne $true) { throw 'Web failed' }
+            }
+            Write-Host "Standalone smoke passed on $name"
+          }
+          Pop-Location
