@@ -183,10 +183,14 @@ def _smoke(archive: zipfile.ZipFile, timeout: int) -> None:
         archive.extractall(temp_directory)
         executable = Path(temp_directory) / PRODUCT / EXECUTABLE
         environment = os.environ.copy()
+        environment.pop("PYTHONPATH", None)
+        environment.pop("PYTHONHOME", None)
+        environment["PYTHONNOUSERSITE"] = "1"
         environment["QT_QPA_PLATFORM"] = "offscreen"
         environment["PYTHONUTF8"] = "1"
         result = subprocess.run(
             [str(executable), "--smoke-test"],
+            cwd=executable.parent,
             env=environment,
             timeout=timeout,
             check=False,

@@ -2,12 +2,20 @@ import base64
 import csv
 import hashlib
 import io
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from zipfile import ZipFile
 
-from tools.build_release import DEMO_MARKERS, check_payload, write_runtime
+from tools.build_release import (
+    DEMO_MARKERS,
+    SHARED_FILES,
+    check_payload,
+    write_runtime,
+    write_shared,
+)
 
 
 class ReleasePayloadTests(unittest.TestCase):
@@ -16,6 +24,101 @@ class ReleasePayloadTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.zip = self.root / "release.zip"
+
+    def test_shared_sources_match_the_only_editable_copy(self):
+        with ZipFile(self.zip, "w") as z:
+            write_shared(z)
+        check_payload(self.zip)
+        with ZipFile(self.zip) as z:
+            self.assertCountEqual(
+                z.namelist(),
+                ["core/aruba2930f_shared/__init__.py", "core/aruba2930f_shared/excel.py"],
+            )
+            for member in z.namelist():
+                original = (
+                    Path(__file__).resolve().parents[2]
+                    / "shared/src"
+                    / member.removeprefix("core/")
+                )
+                self.assertEqual(z.read(member), original.read_bytes())
+
+    def test_extracted_web_app_cannot_borrow_the_development_helper(self):
+        web = Path(__file__).resolve().parents[1]
+        app = "core/aruba2930f_backup"
+        with ZipFile(self.zip, "w") as z:
+            for file in ("__init__.py", "_report_cells.py", "reporting.py"):
+                z.write(web / app / file, f"{app}/{file}")
+            write_shared(z)
+        check_payload(self.zip)
+        extracted = self.root / "app"
+        with ZipFile(self.zip) as z:
+            z.extractall(extracted)
+        (extracted / "runtime").mkdir()
+        probe = (
+            "import sys; sys.path[:0] = sys.argv[1:]; "
+            "from aruba2930f_backup.reporting import write_result_workbook; "
+            "write_result_workbook('.', [])"
+        )
+
+        def run_probe():
+            return subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    probe,
+                    str(extracted / "core"),
+                    str(web.parent / "shared/src"),
+                ],
+                cwd=self.root,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+
+        result = run_probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = self.root / "result.xlsx"
+        self.assertTrue(report.is_file())
+        report.unlink()
+        for member, source in SHARED_FILES.items():
+            with self.subTest(missing=member):
+                path = extracted / member
+                path.unlink()
+                result = run_probe()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertRegex(result.stderr, b"ImportError|ModuleNotFoundError")
+                self.assertFalse(report.exists())
+                path.write_bytes(source.read_bytes())
+
+    def test_missing_modified_duplicate_and_shadowed_shared_modules_are_rejected(self):
+        excel = "core/aruba2930f_shared/excel.py"
+        for member in SHARED_FILES:
+            with self.subTest(missing=member):
+                with ZipFile(self.zip, "w") as z:
+                    for name, source in SHARED_FILES.items():
+                        if name != member:
+                            z.write(source, name)
+                with self.assertRaisesRegex(ValueError, "Missing shared"):
+                    check_payload(self.zip)
+        with ZipFile(self.zip, "w") as z:
+            z.writestr(excel, b"")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            check_payload(self.zip)
+        for extra in (
+            excel.upper(),
+            "core/aruba2930f_shared/other.py",
+            "runtime/packages/aruba2930f_shared/excel.py",
+            "runtime/aruba2930f_shared.py",
+            "core/../core/aruba2930f_shared/excel.py",
+        ):
+            with self.subTest(extra=extra):
+                with ZipFile(self.zip, "w") as z:
+                    write_shared(z)
+                    z.writestr(extra, b"")
+                with self.assertRaisesRegex(ValueError, "Duplicate|Unexpected"):
+                    check_payload(self.zip)
 
     def test_finished_zip_rejects_retired_code_and_unexpected_datasets(self):
         for name, content in (
@@ -89,6 +192,7 @@ class ReleasePayloadTests(unittest.TestCase):
             path.write_bytes(data)
         with ZipFile(self.zip, "w") as z:
             write_runtime(z, runtime)
+            write_shared(z)
         check_payload(self.zip)
         prefix = "runtime/packages/"
         with ZipFile(self.zip) as z:
