@@ -55,7 +55,11 @@ jobs:
               if ($files.Count -ne 1) { throw "Expected one package" }
               $file = $files[0]
               $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-              $sum = ([IO.Path]::ChangeExtension($file.FullName, '.sha256'))
+              if ('${{ matrix.app }}' -eq 'desktop') {
+                $sum = $file.FullName + '.sha256'
+              } else {
+                $sum = [IO.Path]::ChangeExtension($file.FullName, '.sha256')
+              }
               if (((Get-Content $sum -Raw).Trim() -split '\s+')[0] -ne $hash) { throw "Hash mismatch" }
               Write-Host "Verified $Revision $($file.Name) SHA256=$hash"
               "$Name · $Revision · $($file.Name) · SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
