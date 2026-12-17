@@ -29,15 +29,14 @@ dependencies = [
 aruba2930f-backup = "aruba2930f_backup.__main__:main"
 aruba2930f-diagnose = "aruba2930f_backup.diagnostics:main"
 
-[tool.setuptools]
-package-dir = {"" = "src"}
-
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["src", "shared/src"]
+namespaces = false
 
 [tool.pytest.ini_options]
 addopts = "-ra --strict-markers --strict-config"
 testpaths = ["tests"]
+pythonpath = ["src", "shared/src"]
 markers = [
   "gui: tests that require a Qt application",
   "integration: loopback-only integration tests",
@@ -45,7 +44,7 @@ markers = [
 
 [tool.coverage.run]
 branch = true
-source = ["aruba2930f_backup"]
+source = ["aruba2930f_backup", "aruba2930f_shared"]
 
 [tool.coverage.report]
 fail_under = 80
@@ -55,7 +54,7 @@ skip_covered = true
 [tool.ruff]
 target-version = "py314"
 line-length = 100
-src = ["src", "tests", "tools"]
+src = ["src", "shared/src", "tests", "tools"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
@@ -64,7 +63,8 @@ ignore = ["E501"]
 [tool.mypy]
 python_version = "3.14"
 strict = true
-packages = ["aruba2930f_backup"]
+packages = ["aruba2930f_backup", "aruba2930f_shared"]
+mypy_path = ["src", "shared/src"]
 warn_unused_ignores = true
 exclude = ["build", "dist"]
 

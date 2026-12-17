@@ -738,7 +738,28 @@ if __name__ == "__main__":
         if args.smoke_test:
             from tempfile import TemporaryDirectory
 
+            from openpyxl import load_workbook
+
+            from aruba2930f_backup import reporting
+            from aruba2930f_shared import excel
+
             with TemporaryDirectory() as temp, LocalServer(("127.0.0.1", 0), Handler) as server:
+                if (ROOT / "runtime").is_dir() and Path(excel.__file__).resolve() != (
+                    ROOT / "core" / "aruba2930f_shared" / "excel.py"
+                ):
+                    raise RuntimeError("Excel helper loaded outside the portable web package.")
+                if reporting.neutralize_excel_text is not excel.neutralize_excel_text:
+                    raise RuntimeError("Unexpected Excel helper.")
+                summary = reporting.ReportSummary(warnings=(f"={VERSION}",))
+                path = reporting.write_result_workbook(temp, [], summary=summary)
+                workbook = load_workbook(path, read_only=True)
+                try:
+                    if workbook.sheetnames != ["Summary", "Devices"] or (
+                        workbook["Summary"]["B12"].value != f"'={VERSION}"
+                    ):
+                        raise RuntimeError("Packaged Excel report check failed.")
+                finally:
+                    workbook.close()
                 server.jobs = Jobs(Path(temp))
                 server.instance = secrets.token_hex(16)
                 for asset in STATIC.values():

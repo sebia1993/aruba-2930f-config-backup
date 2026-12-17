@@ -20,6 +20,11 @@ from urllib.request import urlopen
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
+SHARED_ROOT = ROOT.parent / "shared" / "src" / "aruba2930f_shared"
+SHARED_FILES = {
+    f"core/aruba2930f_shared/{filename}": SHARED_ROOT / filename
+    for filename in ("__init__.py", "excel.py")
+}
 VERSION = "1.34.0"
 PYTHON = "3.14.3"
 EMBED_SHA256 = "ad4961a479dedbeb7c7d113253f8db1b1935586b73c27488712beec4f2c894e6"
@@ -303,11 +308,30 @@ def write_runtime(archive, root):
         archive.writestr(member, output.getvalue())
 
 
+def write_shared(archive):
+    """Ship only the reviewed cell helpers, never the whole source tree."""
+    for member, source in SHARED_FILES.items():
+        if source.resolve(strict=True) != source:
+            raise ValueError(f"Unexpected shared source path: {member}")
+        archive.write(source, member)
+
+
 def check_payload(path):
     """Inspect finished ZIP entries, including files not used by the initial screen."""
+    seen = set()
     with ZipFile(path) as archive:
         for name in archive.namelist():
             p = PurePosixPath(name)
+            if not p.parts or p.as_posix() != name or ".." in p.parts or "\\" in name:
+                raise ValueError(f"Unexpected ZIP member path: {name}")
+            if name.casefold() in seen:
+                raise ValueError(f"Duplicate ZIP member: {name}")
+            seen.add(name.casefold())
+            if name in SHARED_FILES:
+                if hashlib.sha256(archive.read(name)).hexdigest() != digest(SHARED_FILES[name]):
+                    raise ValueError(f"Shared source hash mismatch: {name}")
+            elif any(part.casefold().split(".")[0] == "aruba2930f_shared" for part in p.parts):
+                raise ValueError(f"Unexpected shared module: {name}")
             base = p.parts[0]
             if dev_payload(p) or (
                 base != "runtime" and base not in APP_TYPES and name not in APP_FILES
@@ -350,6 +374,9 @@ def check_payload(path):
                 raise ValueError(f"Unfiltered console demonstration in {name}")
             if p.suffix == ".textfsm" and SAMPLE_COMMENT.search(data):
                 raise ValueError(f"Sample CLI output in parser comments: {name}")
+        missing = SHARED_FILES.keys() - set(archive.namelist())
+        if missing:
+            raise ValueError(f"Missing shared modules: {sorted(missing)}")
 
 
 def package(output):
@@ -364,6 +391,7 @@ def package(output):
                 for file in sorted(source.rglob("*")):
                     if file.is_file() and "__pycache__" not in file.parts and file.suffix != ".pyc":
                         archive.write(file, f"{base}/{file.relative_to(source).as_posix()}")
+            write_shared(archive)
             write_runtime(archive, RUNTIME)
             for filename in APP_FILES:
                 archive.write(ROOT / filename, filename)
