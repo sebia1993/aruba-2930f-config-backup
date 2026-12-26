@@ -1,5 +1,13 @@
 # 개발 기록
 
+## 2026-12-26 21:23 KST · #137 모니터링 복원과 Ping 프로필 검사
+
+기준 커밋 `509b42f4e322dafd5318af129da9884eccd4cd23`의 [Windows 첫 검사](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/51945230659/attempts/1)에서 수동 작업 체크박스 선택 시간이 초과됐다. 별도 모의 Chromium 시험에서 동일 장비를 복원한 뒤 첫 모니터 응답이 늦게 도착하면 선택한 목록이 매트릭스로 돌아가는 현상을 2회 재현했다. Windows 실패 원인이 같았는지는 확인되지 않았다.
+
+- 같은 장비의 활성 포트가 복원된 경우에 한해 화면 선택을 유지한다. 최초 조회와 다른 대상은 매트릭스를 연다. 이전 커밋의 Ping 프로필 저장 시험은 요청 성공, 이름, 목록 선택과 안내 문구를 모두 확인한다.
+- `local-web`에서 `node --check static/monitoring.js`와 `node --test tests/test_power_matrix.cjs tests/test_manual_queue_ui.cjs`를 실행했다. 회귀 시험 추가 후 수정 전에는 복원 경로가 실패했고, 수정 후 22건이 통과했다. 모의 Chromium의 `tests/browser_manual_queue.py` 전체 흐름과 지연 응답 2회도 통과했다.
+- 최종 커밋의 Windows Server 자동 검사와 설치 검증은 [PR #137](https://github.com/sebia1993/aruba-2930f-config-backup/pull/137)과 병합 후 main 실행 기록을 참조한다. Windows 11 사용자 PC와 실장비 확인은 별도다.
+
 ## 2026-12-01 11:55 KST · WIN-DIST-001 Windows 표준 사용자 전체 라이프사이클 통과 및 진단 코드 정리
 
 브랜치 `feature/local-web-unified-launcher`의 후보 `f85ac55`에 대해 실행한
