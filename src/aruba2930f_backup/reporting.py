@@ -18,6 +18,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from aruba2930f_shared.excel import neutralize_excel_text as neutralize_excel_text
+
 DEVICE_HEADERS = (
     "IP",
     "Hostname",
@@ -36,7 +38,6 @@ DEVICE_HEADERS = (
     "Error Message",
 )
 
-_FORMULA_PREFIXES = ("=", "+", "-", "@")
 _IPV4_TEXT = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 _CONTROL_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _LOG_ALLOWED_FIELDS = {
@@ -110,21 +111,6 @@ def _plain(value: Any) -> Any:
         return value.value
     if isinstance(value, Path):
         return str(value)
-    return value
-
-
-def neutralize_excel_text(value: Any) -> Any:
-    """Prevent untrusted device text from becoming an Excel formula."""
-
-    value = _plain(value)
-    if isinstance(value, datetime) and value.tzinfo is not None:
-        # Excel stores wall-clock values and rejects timezone-aware datetimes.
-        value = value.astimezone().replace(tzinfo=None)
-    if not isinstance(value, str):
-        return value
-    value = _CONTROL_TEXT.sub("", value)
-    if value.lstrip().startswith(_FORMULA_PREFIXES):
-        return f"'{value}"
     return value
 
 
