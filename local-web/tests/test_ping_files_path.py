@@ -151,6 +151,60 @@ class PingFileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             general_excel(self.jobs, "0" * 32, {"indices": [True]})
 
+    def test_inventory_excel_keeps_job_and_selected_rows_across_page_boundary(self):
+        job_id = "c" * 32
+        destination = "198.51.100.8"
+        devices = [
+            dict(
+                hostname=f"sw-{index}", swIp=f"192.0.2.{index}", gwIp=destination, bbIp="", nmsIp=""
+            )
+            for index in (1, 2)
+        ]
+        rows = [
+            dict(
+                index=i,
+                ip=devices[int(i == 512)]["swIp"],
+                destination_ip=destination,
+                status="normal" if i < 512 else "no_reply",
+            )
+            for i in range(513)
+        ]
+        calls = []
+
+        def page(key, after=0):
+            calls.append((key, after))
+            return dict(
+                state="done",
+                started="",
+                finished="",
+                result=dict(
+                    total=513,
+                    completed=513,
+                    inventoryRows=devices,
+                    inventoryRoles=["gwIp"],
+                    rows=rows[after : after + 512],
+                ),
+            )
+
+        self.jobs.ping_status = page
+        book = load_workbook(BytesIO(general_excel(self.jobs, job_id, {"indices": [511, 512]})))
+        self.addCleanup(book.close)
+        self.assertEqual(calls, [(job_id, 0), (job_id, 512)])
+        self.assertEqual(book["요약"]["B1"].value, job_id)
+        self.assertEqual([c.value for c in book["상세 결과"]["A"][1:]], [511, 512])
+        self.assertEqual([c.value for c in book["장비별 결과"]["F"][1:]], ["정상", "응답 없음"])
+
+    def test_excel_rejects_repeated_result_in_place_of_missing_selection(self):
+        row = dict(index=0, ip="192.0.2.1", destination_ip="198.51.100.8", status="normal")
+        self.jobs.ping_status = lambda key, after=0: dict(
+            state="done",
+            started="",
+            finished="",
+            result=dict(total=2, completed=2, rows=[row]),
+        )
+        with self.assertRaises(ValueError):
+            general_excel(self.jobs, "a" * 32, {"indices": [0, 1]})
+
     def test_inventory_excel_reuses_result_only_within_its_switch_and_export_scope(self):
         shared = "198.51.100.1"
         a = {
@@ -193,8 +247,10 @@ class PingFileTests(unittest.TestCase):
         )
 
         def report(indices):
-            wb = load_workbook(BytesIO(general_excel(self.jobs, "a" * 32, {"indices": indices})))
+            job_id = "a" * 32
+            wb = load_workbook(BytesIO(general_excel(self.jobs, job_id, {"indices": indices})))
             self.addCleanup(wb.close)
+            self.assertEqual(wb["요약"]["B1"].value, job_id)
             return wb["장비별 결과"]
 
         full = report([0, 1])
@@ -238,8 +294,10 @@ class PingFileTests(unittest.TestCase):
         )
 
         def cells(indices):
-            wb = load_workbook(BytesIO(general_excel(self.jobs, "a" * 32, {"indices": indices})))
+            job_id = "a" * 32
+            wb = load_workbook(BytesIO(general_excel(self.jobs, job_id, {"indices": indices})))
             self.addCleanup(wb.close)
+            self.assertEqual(wb["요약"]["B1"].value, job_id)
             sheet = wb["장비별 결과"]
             return sheet["F2"].value, sheet["G2"].value
 
