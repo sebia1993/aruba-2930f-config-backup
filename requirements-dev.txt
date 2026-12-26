@@ -1,6 +1,9 @@
 -r requirements.txt
 
 cyclonedx-bom==7.3.1
+# PyPI omits this CPython 3.14 Windows wheel; pin the verified official release.
+lxml @ https://github.com/lxml/lxml/releases/download/lxml-6.2.1/lxml-6.2.1-cp314-cp314-win_amd64.whl#sha256=4507e3c6e0586c7d26aae76afe0c397a438f428ec8b9924ed60b2a482b6c24c7 ; sys_platform == "win32"
+lxml==6.2.1 ; sys_platform != "win32"
 mypy==2.3.1
 pip-audit==2.10.1
 pyinstaller==6.22.2

@@ -163,3 +163,38 @@ test('initial database error remains visible if later lookups find no receipt', 
   assert.equal(h.calls.filter(c=>c.path==='/api/jobs').length,1);
   assert.equal(h.storage.size,1);
 });
+
+for (const [scenario, liveId, sameScope, expected] of [
+  ['restored live ports', 1, true, 'list'],
+  ['the initial reading', null, true, 'matrix'],
+  ['a different switch scope', 1, false, 'matrix'],
+]) {
+  test('first monitor response shows ' + expected + ' for ' + scenario, async () => {
+    const script = readFileSync(join(__dirname, '../static/monitoring.js'), 'utf8');
+    const snapshot = { active: true, monitorId: 'monitor', lastJobId: 'read', intervalMinutes: 1 };
+    const window = { addEventListener() {}, portTools: { matchesInventory: () => sameScope, restoreInventory() {} } };
+    let poll, view = 'matrix';
+    const applied = [];
+    runInNewContext(script, {
+      window, document: { addEventListener() {} },
+      ui: { appReady: true, bootMonitor: snapshot, token: 'fixture', liveId },
+      $: () => ({
+        dataset: {}, addEventListener() {}, setAttribute() {},
+        closest: () => ({ classList: { contains: () => true } }),
+      }),
+      setTimeout: fn => { poll = fn; }, clearTimeout() {},
+      api: async path => path === '/api/monitor' ? snapshot : {
+        groups: [{}], query: { rows: [{ id: '1' }] },
+      },
+      portKey: row => row.id, portObserved: () => true,
+      monitor: () => ({ setPresentation: mode => { view = mode; } }),
+      receivePorts: (_query, preserve) => applied.push(preserve),
+      clearPorts() {}, setQueryWorkspace() {},
+    });
+    const pending = poll();
+    view = 'list';
+    await pending;
+    assert.deepEqual(applied, [expected === 'list']);
+    assert.equal(view, expected);
+  });
+}

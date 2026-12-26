@@ -67,7 +67,9 @@
     const success=query.rows.some(portObserved);
     const first=firstView;
     firstView=false;
-    if (first) monitor()?.setPresentation('matrix');
+    // A reload can restore the same live ports before the first poll finishes.
+    // Keep any view the operator selected while that poll was in flight.
+    if (first && !preserve) monitor()?.setPresentation('matrix');
     const matrixFirst=$('matrixWorkspace').closest('[data-page]').classList.contains('matrix-first');
     if (!success || first || (!matrixFirst && $('queryTargets').value===startText)) setQueryWorkspace(success);
     return true;

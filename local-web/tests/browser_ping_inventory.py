@@ -64,6 +64,22 @@ def simulated_device(_plan, target, credentials, _cancel):
     yield SimpleNamespace(run_pair=run)
 
 
+def save_profile(page, name):
+    page.locator("#pingProfileName").fill(name)
+    with page.expect_response(
+        lambda response: (
+            response.request.method == "POST"
+            and urlsplit(response.url).path == "/api/ping/profiles/save"
+        ),
+        timeout=15000,
+    ) as saved:
+        page.locator("#pingProfileSave").click()
+    assert saved.value.ok, saved.value.status
+    assert saved.value.json() == {"name": name}
+    expect(page.locator("#pingProfileList")).to_have_value(name, timeout=15000)
+    expect(page.locator("#pingProfileStatus")).to_have_text("이 PC에 프로필을 저장했습니다.")
+
+
 def exercise(page, url):
     global cohort
     errors = []
@@ -166,9 +182,7 @@ def exercise(page, url):
     expect(page.locator("#pingInputMode")).to_have_value("inventory")
     expect(page.locator("#pingInventoryStatus")).to_contain_text("측정 5조합")
     expect(page.locator("#pingConcurrency")).to_have_value("1")
-    page.locator("#pingProfileName").fill("엑셀 입력")
-    page.locator("#pingProfileSave").click()
-    expect(page.locator("#pingProfileStatus")).to_contain_text("저장했습니다")
+    save_profile(page, "엑셀 입력")
     page.locator("#pingInputMode").select_option("list")
     page.locator("#pingProfileLoad").click()
     expect(page.locator("#pingInputMode")).to_have_value("inventory")
@@ -294,9 +308,7 @@ def exercise(page, url):
     page.locator("#pingInterval").select_option("1")
     page.locator("#pingRepetitions").fill("3")
     page.locator("#pingProfiles summary").click()
-    page.locator("#pingProfileName").fill("주기 점검")
-    page.locator("#pingProfileSave").click()
-    expect(page.locator("#pingProfileStatus")).to_contain_text("저장했습니다")
+    save_profile(page, "주기 점검")
     page.locator("#pingInterval").select_option("0")
     page.locator("#pingRepetitions").fill("5")
     page.locator("#pingProfileList").select_option("주기 점검")

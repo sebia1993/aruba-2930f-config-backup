@@ -1,0 +1,13 @@
+{
+  "productId": "Aruba2930FLocalWeb",
+  "productName": "Aruba 2930F 네트워크 통합 관리",
+  "publicExe": "Aruba2930F.exe",
+  "applicationExe": "Aruba2930F.App.exe",
+  "appId": "{A9E790CB-610A-4CE9-8DDA-9802E576BEB0}",
+  "installSubdir": "Aruba2930FLocalWeb",
+  "dataSubdir": "Aruba2930FLocalWeb",
+  "appMutex": "Local\\Aruba2930FLocalWeb.App",
+  "downloadMutexPrefix": "Local\\Aruba2930FLocalWeb.Download.",
+  "windowTitle": "Aruba 2930F 로컬 웹",
+  "updateUrl": "https://github.com/sebia1993/aruba-2930f-config-backup/releases"
+}
