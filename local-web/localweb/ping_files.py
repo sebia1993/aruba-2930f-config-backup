@@ -249,15 +249,15 @@ def general_excel(jobs, key, data):
             raise ValueError("결과 페이지를 다시 확인하세요.")
         rows.extend(page)
     chosen = [row for row in rows if row["index"] in want]
-    if len(chosen) != len(want):
+    if len(chosen) != len(want) or {row["index"] for row in chosen} != want:
         raise ValueError("요청한 조합이 없습니다.")
     book = Workbook(write_only=True)
     if inventory := result.get("inventoryRows"):
         separate = result.get("inventoryRoleSessions", False)
         summaries = {}
         for row in chosen:
-            key = row["inventory_roles"][0] if separate else row["destination_ip"]
-            summaries[row["ip"], key] = _general_summary(row)
+            result_key = row["inventory_roles"][0] if separate else row["destination_ip"]
+            summaries[row["ip"], result_key] = _general_summary(row)
         if len(chosen) < result["total"] or result.get("parentRunId"):
             included_devices = {r["ip"] for r in chosen}
             inventory = [row for row in inventory if row["swIp"] in included_devices]
