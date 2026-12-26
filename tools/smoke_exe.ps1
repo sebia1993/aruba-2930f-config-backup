@@ -17,9 +17,13 @@ if ([IO.Path]::GetExtension($resolvedExe) -ne ".exe") {
 
 $startInfo = [Diagnostics.ProcessStartInfo]::new()
 $startInfo.FileName = $resolvedExe
+$startInfo.WorkingDirectory = [IO.Path]::GetDirectoryName($resolvedExe)
 $startInfo.Arguments = "--smoke-test"
 $startInfo.UseShellExecute = $false
 $startInfo.CreateNoWindow = $true
+$startInfo.EnvironmentVariables.Remove("PYTHONPATH")
+$startInfo.EnvironmentVariables.Remove("PYTHONHOME")
+$startInfo.EnvironmentVariables["PYTHONNOUSERSITE"] = "1"
 $startInfo.EnvironmentVariables["QT_QPA_PLATFORM"] = "offscreen"
 $startInfo.EnvironmentVariables["PYTHONUTF8"] = "1"
 

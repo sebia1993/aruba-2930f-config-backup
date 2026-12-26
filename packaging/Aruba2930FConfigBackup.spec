@@ -7,7 +7,7 @@ src_root = repo_root / "src"
 
 analysis = Analysis(
     [str(repo_root / "packaging" / "entrypoint.py")],
-    pathex=[str(src_root)],
+    pathex=[str(src_root), str(repo_root / "shared" / "src")],
     binaries=[],
     datas=[],
     hiddenimports=[],

@@ -7,6 +7,8 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from . import __version__
 
@@ -60,8 +62,36 @@ def _smoke_test() -> int:
     finally:
         window.close()
         developer_inspector.close()
+    _check_report()
     print(json.dumps({"application": "Aruba2930FConfigBackup", "version": __version__, "ok": True}))
     return 0
+
+
+def _check_report() -> None:
+    """Exercise the packaged report path without opening a session or using operator data."""
+    from openpyxl import load_workbook
+
+    from aruba2930f_shared import excel
+
+    from . import reporting
+
+    if getattr(sys, "frozen", False):
+        bundle = Path(sys.executable).resolve().parent
+        if not Path(excel.__file__).resolve().is_relative_to(bundle):
+            raise RuntimeError("Excel helper loaded outside the portable package.")
+    if reporting.neutralize_excel_text is not excel.neutralize_excel_text:
+        raise RuntimeError("Unexpected Excel helper.")
+    with TemporaryDirectory() as directory:
+        summary = reporting.ReportSummary(warnings=(f"={__version__}",))
+        path = reporting.write_result_workbook(directory, [], summary=summary)
+        workbook = load_workbook(path, read_only=True)
+        try:
+            if workbook.sheetnames != ["Summary", "Devices"] or (
+                workbook["Summary"]["B12"].value != f"'={__version__}"
+            ):
+                raise RuntimeError("Packaged Excel report check failed.")
+        finally:
+            workbook.close()
 
 
 def _show_fatal_diagnostic(code: str) -> int:
