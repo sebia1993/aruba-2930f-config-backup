@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 const all = (selector, parent = document) => [...parent.querySelectorAll(selector)];
 const operationNames = {poe_on: 'Power ON', poe_off: 'Power OFF', enable: '포트 활성화 (Enable)', disable: '포트 비활성화 (Disable)'};
 const jobNames = {
+  'topology.query': '구성도 조회',
   'session.open': '접속 계정 적용', 'session.close': '세션 해제', 'hostkey.inspect': '호스트 키 조회',
   'hostkey.approve': '호스트 키 승인', 'hostkey.list':'등록된 키 조회', 'hostkey.forget':'등록된 키 삭제', 'ports.query': '포트 조회', 'ports.refresh':'선택 범위 재조회',
   'profiles.export': '대상 프로필 저장', 'profiles.import': '대상 프로필 열기',
@@ -87,6 +88,7 @@ function sync() {
   $('shutdown').disabled = ui.busy || !ui.token;
   updateControlTarget();
   window.cableTools?.sync();
+  window.topologyTools?.sync();
   window.powerMonitoring?.sync();
 }
 async function api(path, data, headers, timeoutMs) {
@@ -187,7 +189,9 @@ async function run(action, body, receive, retryKeys=null) {
       await window.portTools.recoverQuery();
       setQueryWorkspace(false);
     } else if (receive) receive(result, cancelled);
-    if (action === 'cable.test') {
+    if (action === 'topology.query') {
+      window.topologyTools.finish(result, cancelled);
+    } else if (action === 'cable.test') {
       notifyCableResult(result, cancelled);
     } else if (['control.apply','control.quick-execute'].includes(action) && hasUncertainControl(result)) {
       notify(result.message || '포트 제어 결과를 확인하지 못했습니다.',true);
@@ -265,6 +269,7 @@ $('dismissStatus').onclick = () => notify('');
 const themeToggle = $('themeToggle');
 function theme(value) {
   document.documentElement.dataset.theme = value;
+  window.topologyTools?.redraw();
   const switchToLight = value === 'dark';
   const label = switchToLight ? '라이트' : '다크';
   themeToggle.querySelector('use').setAttribute('href', switchToLight ? '#i-sun' : '#i-moon');
@@ -506,6 +511,7 @@ function route() {
   if (dialog.open) dialog.close();
   if (queryCredentials.open) queryCredentials.close();
   if (name === 'cable') window.cableTools?.sync();
+  if (name === 'topology') window.topologyTools?.open();
 }
 window.addEventListener('hashchange',route);
 route();
@@ -1269,6 +1275,7 @@ async function start() {
         setQueryWorkspace(ui.rows.some(portObserved));
       } else setQueryWorkspace(false);
     }
+    // The topology page restores only the current session's snapshot on route().
     if (resumed?.action === 'backup.run' && Array.isArray(resumed.result.rows)) {
       showBackupResult(resumed.result);
     } else if (resumed?.action === 'profiles.export' && resumed.result.files?.length) {

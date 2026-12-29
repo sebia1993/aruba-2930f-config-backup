@@ -36,6 +36,7 @@ ACTIONS = frozenset(
         "hostkey.forget",
         "ports.query",
         "ports.refresh",
+        "topology.query",
         "cable.test",
         "targets.preview",
         "targets.apply",
@@ -55,6 +56,7 @@ ACTIONS = frozenset(
         "control.import-history",
     ]
 )
+SESSION_CHANGES = frozenset({"session.open", "session.close", "hostkey.forget"})
 PERSIST = {
     "ports.query",
     "ports.refresh",
@@ -167,6 +169,7 @@ class Jobs:
         self.pending_since = {}
         self.busy_workspace = None
         self.port_view = None
+        self._topology = None
         self.active = None
         self.closing = False
         self.cancel_event = None
@@ -213,6 +216,7 @@ class Jobs:
                 "nextAt": plan.next_at if plan else None,
                 "jobId": plan.job if plan else None,
                 "lastJobId": plan.last_job if plan else None,
+                "topologyJobId": self._topology["jobId"] if self._topology else None,
                 "lastFinished": plan.last_finished if plan else None,
                 "lastSuccess": plan.last_success if plan else None,
                 "error": plan.error if plan else "",
@@ -1071,6 +1075,11 @@ class Jobs:
                 history.append(item)
             return history
 
+    def topology_snapshot(self):
+        """Last completed manual read for this SSH session, independent of monitoring."""
+        with self.lock:
+            return self._topology if self.operations.credentials is not None else None
+
     def workspace(self):
         with self.lock:
             if self.active:
@@ -1215,7 +1224,9 @@ class Jobs:
                 result = self.controls.dispatch_queued(action, body, cancel)
             else:
                 result = service.dispatch(action, body, cancel)
-            if cancel.is_set():
+            # A successful session mutation has already taken effect. Do not retain
+            # observations from the previous credentials on a late cancel.
+            if cancel.is_set() and action not in SESSION_CHANGES:
                 state = "cancelled"
         except (ValueError, CollectionFailure) as exc:
             uncertain_failure = getattr(exc, "control_outcome_unknown", False)
@@ -1436,6 +1447,14 @@ class Jobs:
                 if action == "ping.trace" and body.get("purpose") == "event" and result:
                     # Run-owned route details follow the history retention/deletion policy.
                     result = {"state": result["state"]}
+                if state == "done" and (action == "topology.query" or action in SESSION_CHANGES):
+                    self._topology = None
+                    for previous in self.recent.values():
+                        if previous["action"] == "topology.query":
+                            previous["result"] = None
+                    if action == "topology.query":
+                        result["jobId"] = key
+                        self._topology = result
                 self.recent[key].update(state=state, finished=finished, result=result, error=error)
                 self.active = self.cancel_event = self.busy_workspace = None
                 if outcome:

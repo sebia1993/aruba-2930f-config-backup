@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/static/port-tools.css">
   <link rel="stylesheet" href="/static/port-links.css">
   <link rel="stylesheet" href="/static/backup-tools.css">
+  <link rel="stylesheet" href="/static/topology.css">
   <script src="/static/power-matrix.js" defer></script>
   <script src="/static/app.js" defer></script>
   <script src="/static/port-tools.js" defer></script>
@@ -24,6 +25,7 @@
   <script src="/static/ping-path.js" defer></script>
   <script src="/static/backup-tools.js" defer></script>
   <script src="/static/lan.js" defer></script>
+  <script src="/static/topology.js" defer></script>
 </head>
 <body>
 <div class="shell">
@@ -35,6 +37,7 @@
         <i class="port-nav-icon" aria-hidden="true"></i><span>포트·PoE 관리</span>
         <small lang="en">Port &amp; PoE Management</small>
       </a>
+      <a href="#topology"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="8" y="2" width="8" height="6" rx="1.5"/><path d="M12 8v4M5 16v-4h14v4"/><rect x="1.5" y="16" width="7" height="6" rx="1.5"/><rect x="15.5" y="16" width="7" height="6" rx="1.5"/></svg>네트워크 구성도</a>
       <a href="#cable"><i class="cable-nav-icon" aria-hidden="true"></i>케이블 진단</a>
       <a href="#ping"><span aria-hidden="true">↔</span>Ping 테스트</a>
       <a href="#backup"><span aria-hidden="true">▤</span>스위치 컨피그 백업</a>
@@ -129,6 +132,49 @@
         </div></div>
         <div id="matrixFeedback" role="region" aria-label="포트 제어 결과"><div id="controlResult" class="output" hidden></div></div>
       </section>
+    </section>
+    <section data-page="topology" id="topology" aria-label="네트워크 구성도" hidden>
+      <form id="topologyForm" autocomplete="off">
+        <div class="topo-heading">
+          <div><h1>네트워크 구성도</h1><p class="hint" id="topologyTime">지정한 스위치의 LLDP 이웃과 지빅 정보를 한 번 조회합니다.</p></div>
+          <div class="topo-actions">
+            <button type="button" id="topologyEdit" aria-controls="topologyFields" aria-expanded="true" hidden>대상 편집</button>
+            <button type="submit" id="topologyQuery" class="primary" data-job disabled>구성도 조회</button>
+          </div>
+        </div>
+        <div class="panel" id="topologyFields">
+          <div>
+            <label for="topologyTargets">스위치 IP <span>한 줄에 한 대</span></label>
+            <textarea id="topologyTargets" required rows="4" spellcheck="false" maxlength="100000" placeholder="IPv4 주소를 붙여넣으세요. 기본 SSH 포트는 22입니다."></textarea>
+            <div class="topo-caption"><span id="topologyCount">입력 0대</span><span>다른 SSH 포트는 IP:포트 형식</span></div>
+          </div>
+          <div class="topo-guide">
+            <h2>양쪽 지빅을 비교하려면</h2>
+            <p>연결된 두 스위치의 IP를 모두 입력하세요. 목록 밖의 장비는 LLDP에서 확인한 정보만 표시합니다.</p>
+            <p>조회 후 스위치를 선택하면 AP와 단말을, 연결선을 선택하면 포트와 광모듈을 볼 수 있습니다.</p>
+          </div>
+        </div>
+      </form>
+      <article id="topologyResults" class="panel" aria-label="장비 연결 현황" hidden>
+        <header>
+          <div class="topo-summary" id="topologySummary"></div>
+          <div class="topo-actions" role="group" aria-label="구성도 보기 방식">
+            <button type="button" id="topologyMap" aria-pressed="true">3D 구성도</button>
+            <button type="button" id="topologyList" aria-pressed="false">연결 목록</button>
+          </div>
+        </header>
+        <div id="topologyFallback" role="status" hidden>이 환경에서 3D 화면을 열 수 없어 같은 조회 결과를 목록으로 표시합니다.</div>
+        <div id="topologyMapWrap">
+          <div class="topo-mapbar">
+            <span class="hint">드래그로 회전 · Shift + 드래그로 이동 · 휠 또는 두 손가락으로 확대</span>
+            <button type="button" id="topologyReset">시점 초기화</button>
+          </div>
+          <div id="topologyScene" role="group" aria-label="스위치와 연결선"></div>
+        </div>
+        <div id="topologyTable" hidden></div>
+        <div id="topologyDetail" aria-live="polite"></div>
+        <details id="topologyIssues" hidden><summary></summary><div></div></details>
+      </article>
     </section>
     <section data-page="cable" aria-labelledby="cableHeading" hidden>
       <div class="heading"><div><h1 id="cableHeading">케이블 진단</h1><p>구리 포트의 케이블 페어별 상태와 거리를 확인합니다.</p></div></div>

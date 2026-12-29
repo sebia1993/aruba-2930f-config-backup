@@ -165,7 +165,9 @@ def _terminal_cells(line: str) -> str:
     return "".join(cells)
 
 
-def _status_table_ports(output: str, *, require_complete: bool) -> dict[str, str]:
+def _status_table_ports(
+    output: str, *, require_complete: bool, media: dict[str, tuple[str, str]] | None = None
+) -> dict[str, str]:
     lines = output.expandtabs().splitlines()
     headers = [i for i, line in enumerate(lines) if line.lower().split() == _STATUS_COLUMNS]
     if len(headers) != 1 or headers[0] + 1 >= len(lines):
@@ -185,6 +187,8 @@ def _status_table_ports(output: str, *, require_complete: bool) -> dict[str, str
     gaps = [slice(left.end(), right.start()) for left, right in pairwise(spans)]
     config = slice(spans[3].start(), spans[3].end())
     status_cell = slice(status_span.start(), status_span.end())
+    speed_cell = slice(spans[4].start(), spans[4].end())
+    type_cell = slice(spans[5].start(), spans[5].end())
     links: dict[str, str] = {}
     between_sections = False
     for line in lines[header + 2 :]:
@@ -214,8 +218,12 @@ def _status_table_ports(output: str, *, require_complete: bool) -> dict[str, str
         )
         # Firmware can pad a name by character count or by terminal cell width.
         # Only accept an aligned interpretation; conflicting readings are unknown.
-        readings = {
-            layout[status_cell].strip().lower()
+        observations = {
+            (
+                layout[status_cell].strip().lower(),
+                layout[speed_cell].strip(),
+                layout[type_cell].strip(),
+            )
             for candidate in candidates
             for layout in (
                 (candidate,) if candidate.isascii() else (candidate, _terminal_cells(candidate))
@@ -225,7 +233,7 @@ def _status_table_ports(output: str, *, require_complete: bool) -> dict[str, str
             and not layout[: port_span.start()].strip()
             and not any(layout[gap].strip() for gap in gaps)
         }
-        if not readings:
+        if not observations:
             if physical:
                 if require_complete:
                     return {}  # A partial inventory cannot stand for the whole switch.
@@ -237,6 +245,14 @@ def _status_table_ports(output: str, *, require_complete: bool) -> dict[str, str
         between_sections = False
         if not physical:
             continue
+        readings = {entry[0] for entry in observations}
+        if media is not None:
+            # Never pick a speed or medium from an ambiguous or duplicate row.
+            if interface not in links and len(observations) == 1:
+                _, speed, port_type = next(iter(observations))
+                media[interface] = (speed, port_type)
+            else:
+                media.pop(interface, None)
         if interface in links:
             links[interface] = UNKNOWN_LINK
         elif readings == {"up"}:
@@ -251,6 +267,13 @@ def _status_table_ports(output: str, *, require_complete: bool) -> dict[str, str
 def parse_interface_inventory(output: str) -> dict[str, str]:
     """Require a complete set of physical rows; their link states can be unknown."""
     return _status_table_ports(output, require_complete=True)
+
+
+def parse_interface_media(output: str) -> dict[str, tuple[str, str, str]]:
+    """Return physical port -> (link, speed, type) from a single complete status table."""
+    media: dict[str, tuple[str, str]] = {}
+    links = _status_table_ports(output, require_complete=True, media=media)
+    return {port: (link, *media.get(port, ("", ""))) for port, link in links.items()}
 
 
 def parse_interface_links(output: str) -> dict[str, str]:

@@ -196,6 +196,7 @@
     $('targetCount').textContent=[count,draft].filter(Boolean).join(' · ');
   }
   function clearSshObservations(endpoints) {
+    window.topologyTools?.clear();
     groups=groups.map(group=>group.all_ports && (!endpoints || endpoints.has(group.ip+':'+group.ssh_port))
       ? {...group,interfaces:[]} : group);
     live.clear(); loading.clear(); focused=''; failureView=null;
