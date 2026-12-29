@@ -41,7 +41,7 @@ except Exception as error:
     # before any listener or device job can start.
     _RUNTIME_IMPORT_ERROR = error
 
-VERSION = "1.35.0"
+VERSION = "1.36.0"
 STATIC = {
     "/": "index.html",
     "/matrix": "matrix.html",
@@ -56,6 +56,10 @@ STATIC = {
             "embed.css",
             "embed.js",
             "port-tools.js",
+            "topology.js",
+            "topology.css",
+            "topology-scene.js",
+            "three.min.js",
             "power-matrix.js",
             "power-history.js",
             "port-tools.css",
@@ -376,6 +380,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._fail(503, "전력 추이를 읽지 못했습니다. 데이터 폴더를 확인하세요.")
             elif path == "/api/workspace":
                 self._json(app.jobs.workspace())
+            elif path == "/api/topology":
+                self._json({"snapshot": app.jobs.topology_snapshot()})
             elif path == "/api/manual-queue":
                 self._json(app.jobs.manual_queue())
             elif re.fullmatch("/api/manual-receipts/" + KEY, path):

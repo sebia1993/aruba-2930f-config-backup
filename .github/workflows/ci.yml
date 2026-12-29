@@ -138,13 +138,15 @@ jobs:
           node --test tests/test_power_matrix.cjs tests/test_manual_queue_ui.cjs
           if ($LASTEXITCODE -ne 0) { throw 'Port matrix or reservation view tests failed.' }
 
-      - name: Exercise manual reservations in a Windows browser
+      - name: Exercise topology, manual reservations and ping in a Windows browser
         working-directory: local-web
         shell: pwsh
         run: |
           python -m pip install --no-input 'playwright==1.65.2' 'greenlet==3.5.6'
           if ($LASTEXITCODE -ne 0) { throw 'Browser test dependency installation failed.' }
           $env:PYTHONPATH = (Resolve-Path ./core).Path
+          python tests/browser_topology.py
+          if ($LASTEXITCODE -ne 0) { throw 'Topology browser workflow failed.' }
           python tests/browser_manual_queue.py
           if ($LASTEXITCODE -ne 0) { throw 'Manual reservation browser test failed.' }
           python tests/browser_ping.py
@@ -174,6 +176,11 @@ jobs:
 
           $extracted = Join-Path $env:RUNNER_TEMP 'local-web-extracted'
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extracted
+          foreach ($asset in 'topology.js', 'topology.css', 'topology-scene.js', 'three.min.js') {
+            if (!(Test-Path -LiteralPath (Join-Path $extracted "static/$asset") -PathType Leaf)) {
+              throw "Missing offline topology asset: $asset"
+            }
+          }
           $runtime = Join-Path $extracted 'runtime/python.exe'
           $server = Join-Path $extracted 'server.py'
           $result = & $runtime -B -X utf8 $server --smoke-test
@@ -241,6 +248,8 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $sbomPath -PathType Leaf)) {
             throw 'Local web CycloneDX SBOM generation failed.'
           }
+          python local-web/tools/bundle_three.py --sbom $sbomPath
+          if ($LASTEXITCODE -ne 0) { throw 'Recording Three.js in SBOM failed.' }
 
       - name: Validate final EXE using a disposable standard user
         shell: pwsh

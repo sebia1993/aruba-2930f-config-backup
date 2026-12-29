@@ -89,6 +89,7 @@
         if (!ui.session.active || changedAccount) window.portTools.clearSshObservations();
         sync();
       }
+      window.topologyTools?.reconcile(next.topologyJobId);
       if (next.active && firstView && next.jobId && !next.lastJobId &&
           (next.jobId!==stagedJob || window.portTools.awaitingDiscovery())) {
         const job=await api('/api/jobs/'+encodeURIComponent(next.jobId));

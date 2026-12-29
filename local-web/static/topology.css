@@ -1,0 +1,94 @@
+/* The topology is a snapshot. Keep status and controls outside the WebGL canvas. */
+#topology {
+  --topo-warn:#ffd085; --topo-alert:var(--bad);
+  padding:18px clamp(10px,1.6vw,26px); width:100%; min-width:0;
+}
+:root[data-theme=light] #topology { --topo-warn:#875300 }
+#topology :is(p,b,small,td,dd,h2,button,span) { overflow-wrap:anywhere }
+#topology button { min-height:36px }
+#topology button[aria-pressed=true] { border-color:var(--teal); color:var(--teal); background:var(--active) }
+.topo-heading,.topo-caption,.topo-mapbar,.topo-actions,.topo-summary,.topo-detail-title,.topo-values {
+  display:flex; align-items:center; gap:8px; flex-wrap:wrap;
+}
+.topo-heading,.topo-caption,.topo-mapbar { justify-content:space-between }
+.topo-heading { margin-bottom:16px }
+.topo-heading h1 { font-size:23px; margin:0 0 4px }
+#topologyQuery { min-width:116px }
+#topologyFields { padding:18px; display:grid; grid-template-columns:minmax(0,1.45fr) minmax(230px,1fr); gap:22px; align-items:center }
+#topologyFields label { display:flex; align-items:center; gap:8px; font-size:14px; color:var(--ink); margin-bottom:9px }
+#topologyFields label span,.topo-caption { font-size:12px; font-weight:400; color:var(--muted) }
+#topologyTargets { display:block; min-height:105px; font-variant-numeric:tabular-nums; margin-bottom:6px }
+#topologyCount { color:var(--teal); font-weight:600 }
+.topo-guide { border-left:1px solid var(--stroke); padding:8px 4px 8px 22px }
+.topo-guide p { margin:6px 0; line-height:1.65; font-size:13px; color:var(--muted); word-break:keep-all }
+#topologyResults { overflow:hidden }
+#topologyResults>header { padding:11px 16px; gap:10px }
+.topo-summary { gap:6px 17px; font-weight:600; font-size:13px; font-variant-numeric:tabular-nums }
+#topology .both { color:var(--teal) }
+#topology .one { color:var(--topo-warn) }
+#topology .conflict { color:var(--topo-alert) }
+.topo-summary span:before { content:""; display:inline-block; vertical-align:middle; width:20px; border-top:2px solid; margin-right:6px }
+.topo-summary .one:before { border-top-style:dashed }
+.topo-summary .conflict:before { content:"⚠"; vertical-align:baseline; width:auto; border:0 }
+#topologyMapWrap { position:relative; background:radial-gradient(circle,var(--stroke) 0.7px,transparent 1px) center / 22px 22px,var(--bg) }
+.topo-mapbar { padding:7px 12px 0; gap:4px 12px }
+.topo-mapbar span { flex:1; min-width:150px }
+#topologyScene { position:relative; overflow:hidden; height:clamp(490px,55dvh,760px); isolation:isolate }
+#topologyScene button { min-height:0 }
+#topologyFallback { padding:12px 16px; color:var(--topo-warn); font-size:13px }
+#topologyDetail,#topologyIssues { padding:14px 17px; border-top:1px solid var(--stroke) }
+#topologyDetail p { margin:6px 0 0; font-size:13px; word-break:keep-all }
+.topo-detail-title { gap:10px }
+.topo-detail-title strong { font-size:13px }
+.topo-pair { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); align-items:start; gap:16px; margin:14px 0 8px }
+.topo-end { min-width:0 }
+.topo-end>b,.topo-end>small { display:block }
+.topo-end small { color:var(--muted); margin-top:2px; font-size:12px }
+.topo-end dl { font-size:12px; display:grid; grid-template-columns:auto minmax(0,1fr); gap:3px 12px; margin:8px 0 0 }
+.topo-end dt { color:var(--muted) }
+.topo-end dd { margin:0; font-variant-numeric:tabular-nums }
+.topo-span { font-size:13px; margin:4px 0; min-width:75px; max-width:140px; text-align:center }
+.topo-span:after { content:""; display:block; border-top:2px solid; margin:7px 0 }
+.topo-span.one:after { border-top-style:dashed }
+.topo-span.conflict:after { border-top-style:dotted }
+.topo-values { margin-top:10px }
+#topologyTable { max-height:52dvh; overflow:auto }
+#topologyTable table { font-size:13px; width:100%; border-collapse:collapse; text-align:left; table-layout:fixed }
+#topologyTable :is(td,th) { padding:9px 12px; border-bottom:1px solid var(--stroke); white-space:normal }
+#topologyTable th { position:sticky; top:0; color:var(--muted); background:var(--field); z-index:1 }
+#topologyTable tr[data-current] { background:var(--active) }
+#topologyTable td small { display:block; color:var(--muted) }
+#topologyTable td button { padding:5px 8px; text-align:left; white-space:normal }
+#topologyTable td:last-child { width:17% }
+#topologyTable .topo-values { margin:0; padding:10px 14px }
+#topologyIssues summary { color:var(--topo-warn) }
+#topologyIssues>div { margin-top:10px; max-height:320px; overflow:auto; display:grid; gap:6px }
+#topologyIssues button { text-align:left; white-space:normal }
+#topologyIssues button b { margin-right:12px }
+#topologyIssues button span { color:var(--muted); font-weight:400 }
+@media(max-width:840px) {
+  #topologyFields { grid-template-columns:minmax(0,1fr); gap:12px; padding:14px }
+  .topo-guide { padding:12px 0 0; border:0; border-top:1px solid var(--stroke) }
+  .topo-guide h2 { font-size:14px }
+}
+@media(max-width:650px), (max-width:950px) and (max-height:500px) {
+  .sidebar nav { grid-template-columns:repeat(5,minmax(0,1fr)) }
+  .sidebar nav a { word-break:keep-all; overflow-wrap:anywhere; line-height:1.15; gap:2px }
+  #topology button:not(#topologyScene button) { min-height:44px }
+  #topologyResults>header,#topologyDetail,#topologyIssues { padding:11px }
+  .topo-heading h1 { font-size:20px }
+  .topo-pair { grid-template-columns:minmax(0,1fr); gap:7px }
+  .topo-span { display:flex; align-items:center; gap:10px; max-width:none }
+  .topo-span:after { flex:1 }
+  .topo-summary { font-size:12px; gap:4px 10px }
+  #topologyTable thead { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden }
+  #topologyTable :is(table,tbody) { display:block }
+  #topologyTable tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); border-top:1px solid var(--stroke); padding:7px }
+  #topologyTable tr td:nth-child(n) { display:block; width:auto; padding:5px; border:0 }
+}
+@media(min-width:651px) and (max-width:950px) and (max-height:500px) {
+  main>.topbar { min-height:73px }
+}
+@media(max-width:380px) {
+  .sidebar nav a { font-size:10px }
+}

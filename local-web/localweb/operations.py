@@ -32,6 +32,7 @@ from aruba2930f_backup.models import (
 from aruba2930f_backup.poe_query import PoEQueryService
 from aruba2930f_backup.poe_query_models import (
     MAX_INTERFACES_PER_TARGET,
+    MAX_TARGETS,
     MAX_TOTAL_INTERFACES,
     PoEQueryResult,
     PoETarget,
@@ -466,6 +467,8 @@ class Operations:
             return self._profile(action, body)
         if self.credentials is None:
             raise ValueError("먼저 SSH 접속 정보를 입력하세요.")
+        if action == "topology.query":
+            return self._topology(body, self.credentials, cancel)
         if action == "ping.trace":
             from .ping_path import run_route
 
@@ -499,6 +502,54 @@ class Operations:
         if action == "backup.run":
             return self._backup(body, self.credentials, cancel)
         raise ValueError("지원하지 않는 작업입니다.")
+
+    def _topology(self, body, credentials, cancel):
+        from .topology_collect import collect_switch
+        from .topology_graph import build_graph
+
+        targets = _switch_targets(body)
+        if len(targets) > MAX_TARGETS:
+            raise TargetInputError(f"스위치는 최대 {MAX_TARGETS}대까지 조회할 수 있습니다.")
+        if len({t.ip for t in targets}) != len(targets):
+            raise TargetInputError("같은 스위치 IP를 여러 SSH 포트로 지정할 수 없습니다.")
+        self._start_progress("구성도 조회 준비 중", len(targets))
+        devices = []
+        # Never add LLDP management addresses to this fixed, operator-supplied scope.
+        for target in targets:
+            _abort_if_cancelled(cancel)
+            self._progress(f"{target.ip} 접속 중")
+            try:
+                device = collect_switch(
+                    self,
+                    target,
+                    credentials,
+                    cancel,
+                    on_progress=lambda stage, ip=target.ip: self._progress(f"{ip} · {stage}"),
+                )
+            except CollectionFailure as exc:
+                if exc.code == ErrorCode.CANCELLED:
+                    raise
+                message = exc.safe_message
+                for secret in (credentials.password, credentials.enable_secret):
+                    if secret:
+                        message = message.replace(secret, "•••")
+                device = dict(
+                    ip=target.ip,
+                    hostname="",
+                    model="",
+                    chassis_id="",
+                    ports=[],
+                    error=message[:250] or exc.code.value,
+                )
+            devices.append(device)
+            self._progress(f"{target.ip} 조회 종료", finished=True)
+        _abort_if_cancelled(cancel)
+        self._progress("장비와 양쪽 포트 대조 중")
+        graph = build_graph(devices)
+        _abort_if_cancelled(cancel)
+        graph["observedAt"] = datetime.now(UTC).isoformat(timespec="seconds")
+        graph["targets"] = "\n".join(t.ip if t.port == 22 else t.endpoint for t in targets)
+        return graph
 
     def _query(self, groups, credentials, cancel, *, refresh: bool, target_text=None) -> dict:
         discovering = {g.target for g in groups if g.all_ports}
