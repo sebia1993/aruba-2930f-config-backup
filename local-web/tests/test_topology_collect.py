@@ -93,6 +93,7 @@ class LoopbackTopologyTest(unittest.TestCase):
             SUMMARY: TABLE,
             BULK_OPTIC: DETAIL,
             PEER: HEADER + NEIGHBOR,
+            LLDP_SUMMARY: LLDP_TABLE,
         }
 
         class Switch(LoopbackArubaSSHServer):
@@ -243,10 +244,11 @@ class TopologyCollectionTests(unittest.TestCase):
     def test_explicitly_empty_switch_needs_no_per_port_reads(self):
         self.bulk()
         self.answers[BULK_PEER] = EMPTY
+        self.answers[LLDP_SUMMARY] = "LLDP Remote Devices Information\nNo neighbors found."
         self.answers[SUMMARY] = "No transceivers found"
         device = self.read()
         self.assertNotIn(BULK_OPTIC, self.written)
-        self.assertNotIn(LLDP_SUMMARY, self.written)
+        self.assertEqual(self.written.count(LLDP_SUMMARY), 1)
         self.assertTrue(all(p["lldp_status"] == "empty" for p in device["ports"]))
         self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 0})
 
@@ -449,6 +451,23 @@ class TopologyCollectionTests(unittest.TestCase):
         device = self.read()
         self.assertEqual(device["ports"][1]["lldp_status"], "multiple")
         self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 1})
+        self.assertNotIn(OPTIC, self.written)
+
+    def test_all_ports_present_but_one_missing_a_second_neighbor(self):
+        self.bulk()
+        for port in ("1", "2/48"):
+            self.answers[BULK_PEER] += NEIGHBOR.replace("1/A1", port)
+            self.answers[LLDP_SUMMARY] += LLDP_TABLE.splitlines()[-1].replace("1/A1", port) + "\n"
+        self.answers[LLDP_SUMMARY] += " 1/A1      | 02 00 00 00 00 03 50     50        peer\n"
+        self.answers[PEER] += NEIGHBOR.replace("PortId : 49", "PortId : 50")
+
+        device = self.read()
+        self.assertEqual([p["lldp_status"] for p in device["ports"]], ["ok", "multiple", "ok"])
+        self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 1})
+        self.assertEqual(self.written.count(LLDP_SUMMARY), 1)
+        self.assertEqual(self.written.count(PEER), 1)
+        self.assertNotIn(LLDP_SUMMARY + " 1", self.written)
+        self.assertNotIn(LLDP_SUMMARY + " 2/48", self.written)
         self.assertNotIn(OPTIC, self.written)
 
     def test_no_retry_on_changed_key_after_output_limit(self):

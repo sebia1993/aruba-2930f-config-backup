@@ -352,14 +352,13 @@ def _bulk_neighbors(read, ports):
     results = parse_lldp_batch(output, ports)
     if results is None:
         return {}
-    if len(results) < len(ports):
-        # The detail CLI normally omits silent ports. A summary confirms zeros
-        # and detects missing neighbor blocks without guessing a peer's identity.
-        counts = parse_lldp_counts(read("neighbor-counts"), ports)
-        if counts is not None:
-            for port, count in counts.items():
-                peers = results.get(port, ())
-                results[port] = peers if peers is not None and len(peers) == count else None
+    # Even when every port appears, a second peer on one port may be missing.
+    # Only use summary counts to check coverage, never to infer peer identities.
+    counts = parse_lldp_counts(read("neighbor-counts"), ports)
+    if counts is not None:
+        for port, count in counts.items():
+            peers = results.get(port, ())
+            results[port] = peers if peers is not None and len(peers) == count else None
     return results
 
 
