@@ -421,6 +421,27 @@ class TopologyCollectionTests(unittest.TestCase):
         self.assertEqual(row["optic"]["model"], "J9150D")
         self.assertNotIn(OPTIC, self.written)
 
+    def test_truncated_inventory_is_not_an_empty_switch(self):
+        self.bulk()
+        self.answers[SUMMARY] = "Transceiver Technical information:\n Port Type"
+        device = self.read()
+        self.assertEqual(device["ports"][1]["optic"]["serial"], "TEST-OPTIC")
+        self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 0})
+        self.assertIn("지빅 목록 조회 실패", device["warnings"])
+
+    def test_known_physical_port_only_in_detail_is_individually_confirmed(self):
+        self.bulk()
+        extra = DETAIL.replace("1/A1", "2/48").replace("TEST-OPTIC", "NEW-MODULE")
+        self.answers[BULK_OPTIC] += extra + DETAIL.replace("1/A1", "99")
+        command = SUMMARY + " 2/48 detail"
+        self.answers[command] = extra.replace("-4.93dBm", "-4.75dBm")
+        device = self.read()
+        self.assertEqual(device["ports"][2]["optic"]["rx"], "-4.75 dBm")
+        self.assertEqual(device["detail_retries"], {"optic": 1, "lldp": 0})
+        self.assertEqual(self.written.count(command), 1)
+        self.assertNotIn(OPTIC, self.written)
+        self.assertNotIn(SUMMARY + " 99 detail", self.written)
+
     def test_missing_second_neighbor_cannot_turn_into_single_confirmed_peer(self):
         self.bulk()
         self.answers[LLDP_SUMMARY] += " 1/A1      | 02 00 00 00 00 03 50     50        peer\n"

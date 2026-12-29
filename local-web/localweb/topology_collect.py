@@ -163,7 +163,7 @@ def _inventory(output, ports):
             for key, value in zip(("type", "model", "serial"), cells[1:4], strict=False)
             if value.lower() not in {"", "-", "--", "n/a", "unknown", "unsupported"}
         }
-    if not table:
+    if not table or (not columns and not result):
         raise _invalid("지빅 목록을 확인하지 못했습니다.")
     return result
 
@@ -270,13 +270,19 @@ def _matches_optic(details, summary):
 
 
 def _bulk_optics(output, ports, inventory):
-    """Keep only complete, unambiguous blocks bound to physical status rows."""
+    """Return verified details and the remaining physical ports to recheck."""
     headers = list(_TRANSCEIVER.finditer(output))
+    candidates = _optic_targets(ports) if inventory is None else inventory.copy()
     seen = set()
     result = {}
     for index, match in enumerate(headers):
         port = match[1]
-        if port not in ports or (inventory is not None and port not in inventory):
+        if port not in ports:
+            continue
+        # A module may have been inserted between commands. Confirm it on
+        # its own port if it wasn't present in a successful inventory.
+        candidates.setdefault(port, {})
+        if inventory is not None and port not in inventory:
             continue
         if port in seen:
             result.pop(port, None)
@@ -294,7 +300,7 @@ def _bulk_optics(output, ports, inventory):
             continue
         if _matches_optic(details, summary):
             result[port] = _optic({**summary, **details})
-    return result
+    return result, {p: value for p, value in candidates.items() if p not in result}
 
 
 def _optic_targets(ports):
@@ -486,23 +492,21 @@ def collect_switch(operations, target, credentials, cancel, *, on_progress=None)
                 raise
             inventory = None
             warnings.append("지빅 목록 조회 실패")
-        optics = {}
+        optics, pending_optics = {}, {}
         if inventory is None or inventory:
             progress("지빅 상세 일괄 조회 중")
-            optics = _bulk_optics(bulk("detail"), ports, inventory)
-        if inventory is None:
-            inventory = _optic_targets(ports)
+            optics, pending_optics = _bulk_optics(bulk("detail"), ports, inventory)
         progress(f"LLDP 상세 일괄 조회 중 · {len(ports)}개 포트")
         peers = _bulk_neighbors(bulk, ports)
         for port, (link, speed, interface_type) in ports.items():
             _cancelled(cancel)
             kind, port_id = local.get(port, ("", ""))
             optic, optic_error = optics.get(port), ""
-            if optic is None and port in inventory:
+            if port in pending_optics:
                 progress(f"포트 {port} · 지빅 상세 개별 조회 중")
                 retries["optic"] += 1
                 # A duplicate inventory row cannot supply missing fields.
-                optic, optic_error = _read_optic(session, port, inventory[port] or {}, cancel)
+                optic, optic_error = _read_optic(session, port, pending_optics[port] or {}, cancel)
             if peers.get(port) is None:
                 progress(f"포트 {port} · LLDP 상세 개별 조회 중")
                 retries["lldp"] += 1
