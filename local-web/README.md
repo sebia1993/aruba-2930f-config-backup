@@ -1,12 +1,12 @@
-# Aruba 2930F 로컬 웹 v1.36.0
+# Aruba 2930F 로컬 웹 v1.37.0
 
 ## Windows 11 x64 설치와 실행
 
-1. [v1.36.0 릴리스](https://github.com/sebia1993/aruba-2930f-config-backup/releases/tag/web-v1.36.0)에서 `Aruba2930F.exe`를 받으세요. 파일 확인용 `Aruba2930F.exe.sha256`과 의존성 목록 `Aruba2930F_v1.36.0_sbom.cdx.json`도 제공합니다. EXE에는 Authenticode 서명이 없습니다.
+1. [v1.37.0 릴리스](https://github.com/sebia1993/aruba-2930f-config-backup/releases/tag/web-v1.37.0)에서 `Aruba2930F.exe`를 받으세요. 파일 확인용 `Aruba2930F.exe.sha256`과 의존성 목록 `Aruba2930F_v1.37.0_sbom.cdx.json`도 제공합니다. EXE에는 Authenticode 서명이 없습니다.
 2. 이전 버전을 사용 중이면 장비 작업이 끝날 때까지 기다린 뒤 **서버 종료**를 누르세요. 기존 설정·DB·이력은 같은 데이터 폴더에 유지됩니다.
 3. **Aruba2930F.exe**를 일반 사용자 권한으로 더블클릭하세요. 처음에는 현재 사용자에게 설치하고 Edge 전용 창을 엽니다. 같은 버전이나 더 높은 버전이 정상 설치돼 있으면 바로 실행합니다. 이후에는 시작 메뉴에서 **Aruba 2930F 네트워크 통합 관리**를 열어도 됩니다.
 
-프로그램 제거 후에도 설정·DB·백업은 보존됩니다. 설치가 중단됐거나 프로그램 파일이 손상된 경우 [설치·실행·복구 정책](https://github.com/sebia1993/aruba-2930f-config-backup/blob/web-v1.36.0/docs/WINDOWS_DISTRIBUTION.md)을 확인하세요.
+프로그램 제거 후에도 설정·DB·백업은 보존됩니다. 설치가 중단됐거나 프로그램 파일이 손상된 경우 [설치·실행·복구 정책](https://github.com/sebia1993/aruba-2930f-config-backup/blob/web-v1.37.0/docs/WINDOWS_DISTRIBUTION.md)을 확인하세요.
 
 ## Ping 테스트와 지원 장비
 
