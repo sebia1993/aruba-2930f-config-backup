@@ -1,12 +1,12 @@
-# Aruba 2930F 로컬 웹 v1.35.0
+# Aruba 2930F 로컬 웹 v1.36.0
 
 ## Windows 11 x64 설치와 실행
 
-1. [v1.35.0 릴리스](https://github.com/sebia1993/aruba-2930f-config-backup/releases/tag/web-v1.35.0)에서 `Aruba2930F.exe`를 받으세요. 파일 확인용 `Aruba2930F.exe.sha256`과 의존성 목록 `Aruba2930F_v1.35.0_sbom.cdx.json`도 제공합니다. EXE에는 Authenticode 서명이 없습니다.
+1. [v1.36.0 릴리스](https://github.com/sebia1993/aruba-2930f-config-backup/releases/tag/web-v1.36.0)에서 `Aruba2930F.exe`를 받으세요. 파일 확인용 `Aruba2930F.exe.sha256`과 의존성 목록 `Aruba2930F_v1.36.0_sbom.cdx.json`도 제공합니다. EXE에는 Authenticode 서명이 없습니다.
 2. 이전 버전을 사용 중이면 장비 작업이 끝날 때까지 기다린 뒤 **서버 종료**를 누르세요. 기존 설정·DB·이력은 같은 데이터 폴더에 유지됩니다.
 3. **Aruba2930F.exe**를 일반 사용자 권한으로 더블클릭하세요. 처음에는 현재 사용자에게 설치하고 Edge 전용 창을 엽니다. 같은 버전이나 더 높은 버전이 정상 설치돼 있으면 바로 실행합니다. 이후에는 시작 메뉴에서 **Aruba 2930F 네트워크 통합 관리**를 열어도 됩니다.
 
-프로그램 제거 후에도 설정·DB·백업은 보존됩니다. 설치가 중단됐거나 프로그램 파일이 손상된 경우 [설치·실행·복구 정책](https://github.com/sebia1993/aruba-2930f-config-backup/blob/web-v1.35.0/docs/WINDOWS_DISTRIBUTION.md)을 확인하세요.
+프로그램 제거 후에도 설정·DB·백업은 보존됩니다. 설치가 중단됐거나 프로그램 파일이 손상된 경우 [설치·실행·복구 정책](https://github.com/sebia1993/aruba-2930f-config-backup/blob/web-v1.36.0/docs/WINDOWS_DISTRIBUTION.md)을 확인하세요.
 
 ## Ping 테스트와 지원 장비
 
@@ -33,7 +33,7 @@ JL320A의 기본 포트는 독립형에서 `1`처럼 번호로 입력합니다. 
 
 방화벽 때문에 시간이 초과되면 **네트워크 공유**를 켠 후 서버 PC에서 배포 폴더를 관리자 PowerShell로 열고 <code>.\Enable-LAN-Firewall.ps1</code>을 실행하세요. 이 규칙은 모든 원격 IPv4 대역을 허용하며, 선택한 서버 주소와 네트워크 어댑터에서 이 앱의 TCP 18766에 적용됩니다. v1.5.0의 규칙을 사용하던 PC에서도 새 배포 폴더의 스크립트를 다시 실행하면 허용 범위가 갱신됩니다. <code>.\Enable-LAN-Firewall.ps1 -Remove</code>로 제거할 수 있습니다.
 
-## 네트워크 구성도 (개발 브랜치)
+## 네트워크 구성도
 
 1. **네트워크 구성도**에서 스위치 IPv4 주소를 한 줄에 하나씩 입력하고 **구성도 조회**를 누르세요. 최대 300대까지 지정할 수 있습니다. 기본 SSH 포트는 22이며 다른 포트는 `IP:포트`로 입력하세요. 입력한 장비에서만 포트 상태, LLDP, 지빅 정보를 읽습니다. 이웃 주소로 자동 접속하지 않습니다.
 2. 스위치를 누르면 LLDP로 확인한 AP와 단말을 펼치거나 접을 수 있습니다. 선을 누르면 양쪽 포트, 링크 상태, 지빅 모델과 지원 규격, 파장, 송수신 광세기 등 장비가 제공한 정보가 표시됩니다. 양쪽에서 포트가 일치하면 실선, 한쪽에서만 확인하면 점선으로 표시합니다. 정보 불일치와 상대를 특정할 수 없는 포트는 별도로 표시합니다. 링크의 Up·Down 상태와 LLDP 확인 여부는 서로 다릅니다.

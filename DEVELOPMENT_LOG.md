@@ -1,5 +1,11 @@
 # 개발 기록
 
+## 2026-12-29 22:18 KST · 로컬 웹 v1.36.0 네트워크 구성도
+
+기능 커밋 `fbd1f21489fbad327873c48af2836f07489fc542`의 [Windows CI](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/52526412383)에서 로컬 웹 테스트 434개와 JavaScript 테스트 22개, 모의 장비 브라우저 검사 및 일반 사용자 EXE 설치 검증 16개가 통과했다. 데스크톱 검사에서는 1,297개 통과, 1개 건너뜀을 확인했다. 해당 빌드는 버전 변경 전 개발용이다.
+
+v1.36.0은 LLDP와 지빅을 수동 조회하고 결과를 오프라인 Three.js 구성도와 목록으로 표시한다. 실제 스위치, 포설된 광케이블, Windows 11 사용자 PC는 현장 검증 범위다. 정식 배포에는 병합된 main의 Windows 검증과 해시 대조를 적용한다.
+
 ## 2026-12-26 21:23 KST · #137 모니터링 복원과 Ping 프로필 검사
 
 기준 커밋 `509b42f4e322dafd5318af129da9884eccd4cd23`의 [Windows 첫 검사](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/51945230659/attempts/1)에서 수동 작업 체크박스 선택 시간이 초과됐다. 별도 모의 Chromium 시험에서 동일 장비를 복원한 뒤 첫 모니터 응답이 늦게 도착하면 선택한 목록이 매트릭스로 돌아가는 현상을 2회 재현했다. Windows 실패 원인이 같았는지는 확인되지 않았다.

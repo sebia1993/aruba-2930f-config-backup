@@ -41,7 +41,7 @@ except Exception as error:
     # before any listener or device job can start.
     _RUNTIME_IMPORT_ERROR = error
 
-VERSION = "1.35.0"
+VERSION = "1.36.0"
 STATIC = {
     "/": "index.html",
     "/matrix": "matrix.html",
