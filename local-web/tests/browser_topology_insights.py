@@ -72,8 +72,17 @@ def check_insights(page, shots):
     count = page.locator("#topologyMatches")
     detail = page.locator("#topologyDetail")
     scope = page.locator("#topologyScope")
-    tool(page, "Changes").click()
-    expect(page.locator("#topologyChangeHint")).to_contain_text("같은 세션")
+    # A broken toolbar reference must not hide an unrelated part of the page.
+    findings_tool = tool(page, "Findings")
+    findings_tool.evaluate("button => button.setAttribute('aria-controls', 'topologySummary')")
+    try:
+        tool(page, "Changes").click()
+        expect(page.locator("#topologySummary")).to_be_visible()
+        expect(page.locator("#topologyChangeHint")).to_contain_text("같은 세션")
+    finally:
+        tool(page, "Summary").evaluate(
+            "button => button.setAttribute('aria-controls', 'topologyFindings')"
+        )
     tool(page, "Paths").click()
     trace = page.locator("#topologyTrace")
     expect(trace).to_be_disabled()

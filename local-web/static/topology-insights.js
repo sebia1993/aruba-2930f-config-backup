@@ -64,7 +64,11 @@ function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
 
   function panel(id) {
     for (const tool of tools) {
-      const target=$(tool.getAttribute('aria-controls'));
+      const target=document.getElementById(tool.getAttribute('aria-controls'));
+      if (!target?.classList.contains('topo-panel') || !results.contains(target)) {
+        tool.setAttribute('aria-expanded','false');
+        continue;
+      }
       target.hidden=target.id !== id;
       tool.setAttribute('aria-expanded', String(!target.hidden));
     }
