@@ -152,6 +152,7 @@ class _Inventory:
                 "chassis_id": chassis_id,
                 "error": device.get("error", ""),
                 "warnings": device.get("warnings", []),
+                "detail_retries": device.get("detail_retries"),
                 "observed_at": device.get("observed_at", ""),
                 "external": False,
             }

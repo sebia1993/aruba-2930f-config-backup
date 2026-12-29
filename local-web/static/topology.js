@@ -109,6 +109,12 @@ window.topologyTools = (() => {
       node.chassis_id && 'Chassis ID ' + node.chassis_id, node.external && 'LLDP 이웃 · 직접 조회 안 함'
     ].filter(Boolean).join(' · '), 'hint'));
     if (node.error) detail.append(elem('p', node.error, 'conflict'));
+    if (node.detail_retries) {
+      const {optic, lldp} = node.detail_retries;
+      detail.append(elem('p', optic || lldp
+        ? '일괄 조회 후 개별 재조회 · 지빅 ' + optic + '개 포트 · LLDP ' + lldp + '개 포트'
+        : '일괄 조회 완료 · 개별 재조회 없음', 'hint'));
+    }
     for (const note of node.warnings || []) detail.append(elem('p', note, 'one'));
     const group = elem('div', undefined, 'topo-values');
     for (const e of links) {

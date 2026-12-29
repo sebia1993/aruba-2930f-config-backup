@@ -88,6 +88,7 @@ def mock_device(n, later):
             ),
         )
     device["hostname"] = ["CORE-01", "SW-2F", "SW-B1", "SW-IDC"][n - 1]
+    device["detail_retries"] = {"optic": 0, "lldp": 1 if later and n == 2 else 0}
     return device
 
 
@@ -146,6 +147,7 @@ def exercise(browser, url, calls, *, fallback=False):
             page.screenshot(path=str(Path(shots) / "topology-fiber.png"), full_page=True)
         page.locator('button[data-node-id="192.0.2.2"]').click()
         expect(page.locator("#topologyScene button").filter(has_text="AP-201")).to_be_visible()
+        expect(page.locator("#topologyDetail")).to_contain_text("일괄 조회 완료 · 개별 재조회 없음")
         if shots:
             page.screenshot(path=str(Path(shots) / "topology-expanded.png"), full_page=True)
         page.locator("#topologyReset").click()
@@ -166,6 +168,10 @@ def exercise(browser, url, calls, *, fallback=False):
         page.locator("#dismissStatus").click()
         if shots:
             page.screenshot(path=str(Path(shots) / "topology.png"), full_page=True)
+        page.locator('button[data-node-id="192.0.2.2"]').click()
+        expect(page.locator("#topologyDetail")).to_contain_text("지빅 0개 포트 · LLDP 1개 포트")
+        if shots:
+            page.screenshot(path=str(Path(shots) / "topology-retry.png"), full_page=True)
         page.locator("#themeToggle").click()
         page.reload()
         expect(page.locator("#topologySummary")).to_contain_text("한쪽 확인 1")

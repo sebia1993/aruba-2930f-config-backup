@@ -3,13 +3,13 @@
 [![CI](https://github.com/sebia1993/aruba-2930f-config-backup/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sebia1993/aruba-2930f-config-backup/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## 로컬 웹 v1.36.0 · Windows 11 x64
+## 로컬 웹 v1.37.0 · Windows 11 x64
 
-[로컬 웹 v1.36.0 다운로드](https://github.com/sebia1993/aruba-2930f-config-backup/releases/tag/web-v1.36.0)에서 **Aruba2930F.exe**를 받아 일반 사용자 권한으로 더블클릭하세요. 처음에는 현재 사용자 계정에 설치하고 Microsoft Edge 전용 창을 엽니다. 다시 실행하면 기존 창을 복원합니다. Python과 개발 도구는 따로 설치할 필요가 없습니다.
+[로컬 웹 v1.37.0 다운로드](https://github.com/sebia1993/aruba-2930f-config-backup/releases/tag/web-v1.37.0)에서 **Aruba2930F.exe**를 받아 일반 사용자 권한으로 더블클릭하세요. 처음에는 현재 사용자 계정에 설치하고 Microsoft Edge 전용 창을 엽니다. 다시 실행하면 기존 창을 복원합니다. Python과 개발 도구는 따로 설치할 필요가 없습니다.
 
 - **업데이트** 전에는 진행 중인 장비 작업을 마친 뒤 **서버 종료**를 누르세요. 기존 설정·DB·이력과 백업은 유지됩니다. 같은 버전이나 더 높은 버전이 정상 설치돼 있으면 설치를 건너뜁니다.
-- **파일 확인**에는 함께 게시하는 `Aruba2930F.exe.sha256`을 사용하세요. 의존성 목록은 `Aruba2930F_v1.36.0_sbom.cdx.json`에서 확인할 수 있습니다. EXE에는 Authenticode 서명이 없습니다.
-- **네트워크 구성도**에서 스위치 IP를 입력하고 **구성도 조회**를 누르면 LLDP 이웃과 지빅 정보를 자동으로 읽습니다. [구성도 사용법](local-web/README.md#네트워크-구성도)에서 연결 상태 표시와 광모듈 정보 확인 방법을 볼 수 있습니다.
+- **파일 확인**에는 함께 게시하는 `Aruba2930F.exe.sha256`을 사용하세요. 의존성 목록은 `Aruba2930F_v1.37.0_sbom.cdx.json`에서 확인할 수 있습니다. EXE에는 Authenticode 서명이 없습니다.
+- **네트워크 구성도**에서 스위치 IP를 입력하고 **구성도 조회**를 누르면 스위치별로 LLDP와 지빅 상세 정보를 일괄 조회합니다. 일괄 응답에서 확인할 수 없는 항목만 포트별로 다시 읽습니다. [구성도 사용법](local-web/README.md#네트워크-구성도)에서 연결 상태 표시와 광모듈 정보 확인 방법을 볼 수 있습니다.
 - **Ping 보고서**의 요약 시트에 원래 작업 ID를 표시합니다. 선택한 결과가 누락되거나 중복되면 내보내기를 중단합니다.
 
 [설치·실행·복구 정책](docs/WINDOWS_DISTRIBUTION.md) · [로컬 웹 사용 안내](local-web/README.md) · [이전 포터블 ZIP v1.34.0](https://github.com/sebia1993/aruba-2930f-config-backup/releases/tag/web-v1.34.0)

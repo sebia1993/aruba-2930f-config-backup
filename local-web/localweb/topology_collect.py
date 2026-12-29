@@ -1,6 +1,7 @@
 """Single-switch topology evidence. The caller owns the shared device job slot."""
 
 import re
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from itertools import pairwise
 
@@ -16,6 +17,8 @@ from aruba2930f_backup.validation import (
     validate_cli_response,
 )
 
+from .topology_lldp import parse_lldp_batch, parse_lldp_counts
+
 
 def _cancelled(cancel):
     if cancel.is_set():
@@ -26,15 +29,43 @@ def _invalid(message):
     return CollectionFailure(ErrorCode.COMMAND_REJECTED, message)
 
 
+def _port_list(ports):
+    """Compress only consecutive physical interfaces within the same member and slot."""
+    if isinstance(ports, str) or not 1 <= len(ports) <= MAX_INTERFACES_PER_TARGET:
+        raise ValueError("조회할 물리 포트 목록을 확인하세요.")
+    groups = {}
+    for name in ports:
+        name = validate_query_interface(name)
+        prefix = name.rstrip("0123456789")
+        groups.setdefault(prefix, set()).add(int(name[len(prefix) :]))
+    parts = []
+    for prefix, numbers in groups.items():
+        start = end = None
+        for n in sorted(numbers):
+            if end is None or n != end + 1:
+                start = n
+                parts.append(f"{prefix}{n}")
+            else:
+                parts[-1] = f"{prefix}{start}-{prefix}{n}"
+            end = n
+    return ",".join(parts)
+
+
 class TopologySession(NetmikoSSHSession):
     """Keep diagnostic command generation separate from the backup allowlist."""
 
-    def read_topology(self, subject, cancel, *, port=None):
-        if port is None:
+    def read_topology(self, subject, cancel, *, port=None, ports=None):
+        if ports is not None:
+            if subject != "neighbors" or port is not None:
+                raise ValueError("LLDP 상세 조회에만 물리 포트 목록을 사용할 수 있습니다.")
+            command = f"show lldp info remote-device {_port_list(ports)}"
+        elif port is None:
             command = {
                 "status": "show interfaces status",
                 "local": "show lldp info local-device",
                 "inventory": "show interfaces transceiver",
+                "detail": "show interfaces transceiver detail",
+                "neighbor-counts": "show lldp info remote-device",
             }[subject]
         else:
             interface = validate_query_interface(port)
@@ -47,6 +78,9 @@ class TopologySession(NetmikoSSHSession):
             raise CollectionFailure(ErrorCode.PAGING_SETUP_FAILED, "SSH 출력 준비가 필요합니다.")
         connection = self._require_connection()
         prompt = self._require_cached_prompt()
+        if ports is not None and len(prompt) + len(command) + 1 >= 511:
+            # A wrapped command echo cannot be matched by the SSH prompt reader.
+            raise _invalid("LLDP 포트 목록이 터미널 한 줄을 초과합니다.")
         try:
             connection.clear_buffer()
             _cancelled(cancel)
@@ -129,7 +163,7 @@ def _inventory(output, ports):
             for key, value in zip(("type", "model", "serial"), cells[1:4], strict=False)
             if value.lower() not in {"", "-", "--", "n/a", "unknown", "unsupported"}
         }
-    if not table:
+    if not table or (not columns and not result):
         raise _invalid("지빅 목록을 확인하지 못했습니다.")
     return result
 
@@ -149,11 +183,14 @@ _DETAIL = {
 }
 
 
+_TRANSCEIVER = re.compile(
+    r"^[ \t]*Transceiver in[ \t]+(?:port[ \t]+)?(\S+?)[ \t]*:?[ \t]*$", re.I | re.M
+)
+
+
 def _detail(output, port):
     # AOS-S can report a numeric Interface Index different from the physical port name.
-    headers = re.findall(
-        r"(?im)^[ \t]*Transceiver in[ \t]+(?:port[ \t]+)?(\S+?)[ \t]*:?[ \t]*$", output
-    )
+    headers = _TRANSCEIVER.findall(output)
     if headers != [port]:
         raise _invalid("지빅 상세 정보의 물리 포트가 일치하지 않습니다.")
     fields = {}
@@ -221,9 +258,62 @@ def _optic(data):
     }
 
 
+def _matches_optic(details, summary):
+    for key in ("model", "serial"):
+        if details.get(key) and summary.get(key) and details[key] != summary[key]:
+            return False
+    return not (
+        details.get("type")
+        and summary.get("type")
+        and _kind(details["type"]).casefold() != _kind(summary["type"]).casefold()
+    )
+
+
+def _bulk_optics(output, ports, inventory):
+    """Return verified details and the remaining physical ports to recheck."""
+    headers = list(_TRANSCEIVER.finditer(output))
+    candidates = _optic_targets(ports) if inventory is None else inventory.copy()
+    seen = set()
+    result = {}
+    for index, match in enumerate(headers):
+        port = match[1]
+        if port not in ports:
+            continue
+        # A module may have been inserted between commands. Confirm it on
+        # its own port if it wasn't present in a successful inventory.
+        candidates.setdefault(port, {})
+        if inventory is not None and port not in inventory:
+            continue
+        if port in seen:
+            result.pop(port, None)
+            continue
+        seen.add(port)
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(output)
+        summary = inventory[port] if inventory is not None else {}
+        if summary is None:
+            continue
+        try:
+            details = _detail(output[match.start() : end], port)
+        except CollectionFailure as exc:
+            if exc.code != ErrorCode.COMMAND_REJECTED:
+                raise
+            continue
+        if _matches_optic(details, summary):
+            result[port] = _optic({**summary, **details})
+    return result, {p: value for p, value in candidates.items() if p not in result}
+
+
+def _optic_targets(ports):
+    # If the inventory CLI fails, only try a single read on likely module
+    # interfaces. The presence of a cage is not evidence of a fiber type.
+    return {
+        name: {}
+        for name, (_, _, kind) in ports.items()
+        if re.search(r"SFP|GBIC", kind, re.I) or _medium(kind, None) in {"fiber", "dac"}
+    }
+
+
 def _read_optic(session, port, summary, cancel):
-    if summary is None:
-        return None, "지빅 목록에서 같은 포트가 중복되었습니다."
     try:
         output = session.read_topology("detail", cancel, port=port)
         if re.search(r"(?im)^[ \t]*No transceiver found\b", output):
@@ -233,14 +323,7 @@ def _read_optic(session, port, summary, cancel):
         if exc.code is not ErrorCode.COMMAND_REJECTED:
             raise
         return _optic(summary) if summary else None, "지빅 상세 조회 실패"
-    if any(
-        details.get(key) and summary.get(key) and details[key] != summary[key]
-        for key in ("model", "serial")
-    ) or (
-        details.get("type")
-        and summary.get("type")
-        and _kind(details["type"]).casefold() != _kind(summary["type"]).casefold()
-    ):
+    if not _matches_optic(details, summary):
         return None, "지빅 목록과 상세 정보가 서로 다릅니다."
     return _optic({**summary, **details}), ""
 
@@ -264,6 +347,21 @@ def _medium(interface_type, optic):
     return "unknown"
 
 
+def _bulk_neighbors(read, ports):
+    output = read("neighbors", ports=ports)
+    results = parse_lldp_batch(output, ports)
+    if results is None:
+        return {}
+    # Even when every port appears, a second peer on one port may be missing.
+    # Only use summary counts to check coverage, never to infer peer identities.
+    counts = parse_lldp_counts(read("neighbor-counts"), ports)
+    if counts is not None:
+        for port, count in counts.items():
+            peers = results.get(port, ())
+            results[port] = peers if peers is not None and len(peers) == count else None
+    return results
+
+
 def _neighbors(session, port, cancel):
     try:
         data = session.read_topology("neighbors", cancel, port=port)
@@ -272,6 +370,10 @@ def _neighbors(session, port, cancel):
         if exc.code is not ErrorCode.COMMAND_REJECTED:
             raise
         return "error", [], "LLDP 이웃 조회 실패"
+    return _neighbor_row(peers)
+
+
+def _neighbor_row(peers):
     # Only topology fields leave the SSH adapter. Power TLVs may contain Decimal values.
     neighbors = [
         {
@@ -306,9 +408,51 @@ def collect_switch(operations, target, credentials, cancel, *, on_progress=None)
         retry_delays_seconds=(),
     )
     warnings, rows = [], []
-    with operations._prepared_diagnostic_session(
-        TopologySession, target, credentials, options, cancel
-    ) as session:
+    retries = {"optic": 0, "lldp": 0}
+
+    def progress(message):
+        _cancelled(cancel)
+        if on_progress:
+            on_progress(message)
+        _cancelled(cancel)
+
+    with ExitStack() as sessions:
+
+        def connect():
+            _cancelled(cancel)
+            if operations.credentials is not credentials:
+                raise ValueError("SSH 세션이 변경되었습니다. 다시 조회하세요.")
+            return sessions.enter_context(
+                operations._prepared_diagnostic_session(
+                    TopologySession, target, credentials, options, cancel
+                )
+            )
+
+        session = connect()
+        recovered = False
+
+        def bulk(subject, **kwargs):
+            nonlocal session, recovered
+            _cancelled(cancel)
+            try:
+                return session.read_topology(subject, cancel, **kwargs)
+            except CollectionFailure as exc:
+                _cancelled(cancel)
+                if exc.code == ErrorCode.COMMAND_REJECTED:
+                    return ""
+                # A timed-out or overlong command can leave unread data on its
+                # channel. Never issue a fallback command on that channel.
+                if recovered or exc.code not in {
+                    ErrorCode.COMMAND_TIMEOUT,
+                    ErrorCode.OUTPUT_LIMIT_EXCEEDED,
+                    ErrorCode.SSH_NEGOTIATION_FAILED,
+                }:
+                    raise
+                sessions.close()
+                progress("일괄 조회 중단 · SSH 지문 재확인 중")
+                session = connect()
+                recovered = True
+                return ""
 
         def show(command, *, optional=False):
             _cancelled(cancel)
@@ -341,22 +485,33 @@ def collect_switch(operations, target, credentials, cancel, *, on_progress=None)
         if not chassis_id or any(not local.get(p, ("", ""))[1] for p in ports):
             warnings.append("일부 로컬 LLDP 식별자를 확인하지 못했습니다.")
         try:
-            inventory = _inventory(session.read_topology("inventory", cancel), ports)
+            inventory = _inventory(bulk("inventory"), ports)
         except CollectionFailure as exc:
             if exc.code is not ErrorCode.COMMAND_REJECTED:
                 raise
-            inventory = {}
+            inventory = None
             warnings.append("지빅 목록 조회 실패")
-        for index, (port, (link, speed, interface_type)) in enumerate(ports.items(), 1):
-            _cancelled(cancel)
-            if on_progress:
-                on_progress(f"포트 {port} · LLDP 및 지빅 조회 ({index}/{len(ports)})")
+        optics, pending_optics = {}, {}
+        if inventory is None or inventory:
+            progress("지빅 상세 일괄 조회 중")
+            optics, pending_optics = _bulk_optics(bulk("detail"), ports, inventory)
+        progress(f"LLDP 상세 일괄 조회 중 · {len(ports)}개 포트")
+        peers = _bulk_neighbors(bulk, ports)
+        for port, (link, speed, interface_type) in ports.items():
             _cancelled(cancel)
             kind, port_id = local.get(port, ("", ""))
-            optic, optic_error = None, ""
-            if port in inventory:
-                optic, optic_error = _read_optic(session, port, inventory[port], cancel)
-            status, neighbors, lldp_error = _neighbors(session, port, cancel)
+            optic, optic_error = optics.get(port), ""
+            if port in pending_optics:
+                progress(f"포트 {port} · 지빅 상세 개별 조회 중")
+                retries["optic"] += 1
+                # A duplicate inventory row cannot supply missing fields.
+                optic, optic_error = _read_optic(session, port, pending_optics[port] or {}, cancel)
+            if peers.get(port) is None:
+                progress(f"포트 {port} · LLDP 상세 개별 조회 중")
+                retries["lldp"] += 1
+                status, neighbors, lldp_error = _neighbors(session, port, cancel)
+            else:
+                status, neighbors, lldp_error = _neighbor_row(peers[port])
             rows.append(
                 {
                     "interface": port,
@@ -383,5 +538,6 @@ def collect_switch(operations, target, credentials, cancel, *, on_progress=None)
         "ports": rows,
         "error": "",
         "warnings": warnings,
+        "detail_retries": retries,
         "observed_at": datetime.now(UTC).isoformat(timespec="seconds"),
     }
