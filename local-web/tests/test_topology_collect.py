@@ -8,7 +8,7 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 from localweb.operations import Operations
-from localweb.topology_collect import TopologySession, _medium, collect_switch
+from localweb.topology_collect import TopologySession, _medium, _port_list, collect_switch
 from verify_http_ssh import interface_status_table
 
 from aruba2930f_backup.hostkeys import sha256_fingerprint
@@ -73,6 +73,14 @@ SUMMARY = "show interfaces transceiver"
 OPTIC = SUMMARY + " 1/A1 detail"
 PEER = "show lldp info remote-device 1/A1"
 OWN = "show lldp info local-device"
+BULK_OPTIC = SUMMARY + " detail"
+LLDP_SUMMARY = "show lldp info remote-device"
+BULK_PEER = LLDP_SUMMARY + " 1,1/A1,2/48"
+LLDP_TABLE = """LLDP Remote Devices Information
+ LocalPort | ChassisId         PortId PortDescr SysName
+ --------- + ----------------- ------ --------- -------
+ 1/A1      | 02 00 00 00 00 02 49     49        remote
+"""
 
 
 class LoopbackTopologyTest(unittest.TestCase):
@@ -83,7 +91,7 @@ class LoopbackTopologyTest(unittest.TestCase):
             "show interfaces status": "\n".join(table).replace("100/1000T", "SFP+     "),
             OWN: LOCAL,
             SUMMARY: TABLE,
-            OPTIC: DETAIL,
+            BULK_OPTIC: DETAIL,
             PEER: HEADER + NEIGHBOR,
         }
 
@@ -136,6 +144,10 @@ class TopologyCollectionTests(unittest.TestCase):
             "show interfaces status": "\n".join(status),
             OWN: LOCAL,
             SUMMARY: TABLE,
+            # Legacy firmware rejects both batch forms. Exercise the original
+            # exact-port checks after the two independent fallback decisions.
+            BULK_OPTIC: "Invalid input: detail",
+            BULK_PEER: "Invalid input: port-list",
             OPTIC: DETAIL,
             PEER: HEADER + NEIGHBOR,
             "show lldp info remote-device 1": EMPTY,
@@ -165,6 +177,107 @@ class TopologyCollectionTests(unittest.TestCase):
 
     def read(self, **kwargs):
         return collect_switch(self.ops, self.target, self.credentials, self.cancel, **kwargs)
+
+    def bulk(self):
+        self.answers[BULK_OPTIC] = DETAIL
+        self.answers[BULK_PEER] = HEADER + NEIGHBOR
+        self.answers[LLDP_SUMMARY] = LLDP_TABLE
+
+    def test_bulk_port_list_is_generated_only_from_valid_physical_ports(self):
+        self.assertEqual(
+            _port_list(["1", "2", "4", "1/2", "1/1", "1/A1", "1/A2", "2/1"]),
+            "1-2,4,1/1-1/2,1/A1-1/A2,2/1",
+        )
+        for ports in ([], ["1-4"], ["1;exit"], ["1,2"], ["1\nshow version"], ["0"], ["all"]):
+            with self.assertRaises(ValueError):
+                _port_list(ports)
+
+    def test_only_missing_or_malformed_port_is_retried(self):
+        self.bulk()
+        self.answers[LLDP_SUMMARY] += " 1         | 02 00 00 00 00 03 50     50        peer\n"
+        self.answers[LLDP_SUMMARY + " 1"] = HEADER + NEIGHBOR.replace("1/A1", "1")
+        self.answers[SUMMARY] += " 2/48   10GbE-SR    J9150D      TEST-SECOND      1234-5678\n"
+        self.answers[BULK_OPTIC] += "\nTransceiver in 2/48\nInterface Index : 5\n"
+        one = SUMMARY + " 2/48 detail"
+        self.answers[one] = DETAIL.replace("1/A1", "2/48").replace("TEST-OPTIC", "TEST-SECOND")
+        device = self.read()
+        self.assertEqual(device["ports"][0]["lldp_status"], "ok")
+        self.assertEqual(device["ports"][2]["optic"]["serial"], "TEST-SECOND")
+        self.assertEqual(device["detail_retries"], {"optic": 1, "lldp": 1})
+        self.assertEqual(self.written.count(one), 1)
+        self.assertEqual(self.written.count(LLDP_SUMMARY + " 1"), 1)
+        self.assertNotIn(OPTIC, self.written)
+        self.assertNotIn(PEER, self.written)
+        self.assertNotIn(LLDP_SUMMARY + " 2/48", self.written)
+
+    def test_rejected_optic_command_does_not_repeat_lldp(self):
+        self.bulk()
+        self.answers[BULK_OPTIC] = "Invalid input: detail"
+        device = self.read()
+        self.assertEqual(device["detail_retries"], {"optic": 1, "lldp": 0})
+        self.assertEqual(self.written.count(OPTIC), 1)
+        self.assertNotIn(PEER, self.written)
+        self.assertEqual(device["ports"][1]["optic"]["rx"], "-4.93 dBm")
+
+    def test_rejected_lldp_command_does_not_repeat_optics(self):
+        self.bulk()
+        self.answers[BULK_PEER] = "Invalid input: port-list"
+        device = self.read()
+        self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 3})
+        self.assertNotIn(OPTIC, self.written)
+        self.assertNotIn(LLDP_SUMMARY, self.written)
+        self.assertEqual(self.written.count(PEER), 1)
+        self.assertEqual(device["ports"][1]["neighbors"][0]["system_name"], "remote")
+
+    def test_repeated_or_contradictory_optic_detail_requires_port_verification(self):
+        for invalid in (DETAIL + DETAIL, DETAIL.replace("TEST-OPTIC", "OTHER"), "not a table"):
+            with self.subTest(invalid=invalid):
+                self.written.clear()
+                self.bulk()
+                self.answers[BULK_OPTIC] = invalid
+                device = self.read()
+                self.assertEqual(self.written.count(OPTIC), 1)
+                self.assertEqual(device["ports"][1]["optic"]["serial"], "TEST-OPTIC")
+                self.assertNotIn(PEER, self.written)
+
+    def test_explicitly_empty_switch_needs_no_per_port_reads(self):
+        self.bulk()
+        self.answers[BULK_PEER] = EMPTY
+        self.answers[SUMMARY] = "No transceivers found"
+        device = self.read()
+        self.assertNotIn(BULK_OPTIC, self.written)
+        self.assertNotIn(LLDP_SUMMARY, self.written)
+        self.assertTrue(all(p["lldp_status"] == "empty" for p in device["ports"]))
+        self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 0})
+
+    def test_invalid_summary_retries_only_ports_with_unknown_coverage(self):
+        self.bulk()
+        self.answers[LLDP_SUMMARY] = "Invalid input: remote-device"
+        device = self.read()
+        self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 2})
+        self.assertNotIn(PEER, self.written)
+        self.assertEqual(self.written.count(LLDP_SUMMARY + " 2/48"), 1)
+
+    def test_bulk_timeout_drops_channel_and_rechecks_host_key_before_fallback(self):
+        self.bulk()
+        self.answers[BULK_PEER] = CollectionFailure(ErrorCode.COMMAND_TIMEOUT, "timeout")
+        device = self.read()
+        self.assertEqual(self.builder.call_count, 2)
+        self.assertEqual(self.probe.probe.call_count, 2)
+        self.assertEqual(self.channel.disconnect.call_count, 2)
+        self.assertEqual(self.written.count(BULK_PEER), 1)
+        self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 3})
+        self.assertNotIn(OPTIC, self.written)
+
+    def test_cancellation_never_falls_back(self):
+        self.bulk()
+        self.answers[BULK_OPTIC] = CollectionFailure(ErrorCode.CANCELLED, "cancelled")
+        with self.assertRaises(CollectionFailure) as exc:
+            self.read()
+        self.assertEqual(exc.exception.code, ErrorCode.CANCELLED)
+        self.assertEqual(self.written[-1], BULK_OPTIC)
+        self.assertNotIn(OPTIC, self.written)
+        self.assertEqual(self.builder.call_count, 1)
 
     def test_physical_port_mapping_no_neighbor_login_no_change(self):
         device = self.read()
@@ -293,11 +406,51 @@ class TopologyCollectionTests(unittest.TestCase):
 
     def test_missing_inventory_never_turns_a_cage_into_copper(self):
         self.answers[SUMMARY] = "Invalid input: transceiver"
+        self.answers[OPTIC] = "Invalid input: transceiver"
         row = self.read()["ports"][1]
         self.assertEqual(row["medium"], "unknown")
         self.assertIsNone(row["optic"])
         self.assertEqual(row["lldp_status"], "ok")
+        self.assertEqual(self.written.count(OPTIC), 1)
+        self.assertNotIn(SUMMARY + " 1 detail", self.written)
+
+    def test_missing_inventory_allows_valid_bulk_optics_without_extra_reads(self):
+        self.bulk()
+        self.answers[SUMMARY] = "Invalid input: transceiver"
+        row = self.read()["ports"][1]
+        self.assertEqual(row["optic"]["model"], "J9150D")
         self.assertNotIn(OPTIC, self.written)
+
+    def test_missing_second_neighbor_cannot_turn_into_single_confirmed_peer(self):
+        self.bulk()
+        self.answers[LLDP_SUMMARY] += " 1/A1      | 02 00 00 00 00 03 50     50        peer\n"
+        self.answers[PEER] = HEADER + NEIGHBOR + NEIGHBOR.replace("PortId : 49", "PortId : 50")
+        device = self.read()
+        self.assertEqual(device["ports"][1]["lldp_status"], "multiple")
+        self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 1})
+        self.assertNotIn(OPTIC, self.written)
+
+    def test_no_retry_on_changed_key_after_output_limit(self):
+        self.bulk()
+        self.answers[BULK_OPTIC] = CollectionFailure(ErrorCode.OUTPUT_LIMIT_EXCEEDED, "limit")
+        self.probe.probe.side_effect = [
+            self.probe.probe.return_value,
+            HostKeyObservation(self.target, "ssh-ed25519", sha256_fingerprint(b"new")),
+        ]
+        with self.assertRaises(CollectionFailure) as exc:
+            self.read()
+        self.assertEqual(exc.exception.code, ErrorCode.HOST_KEY_CHANGED)
+        self.assertEqual(self.written[-1], BULK_OPTIC)
+        self.builder.assert_called_once()
+
+    def test_second_lost_channel_aborts_without_repeated_connections(self):
+        self.answers[BULK_OPTIC] = CollectionFailure(ErrorCode.OUTPUT_LIMIT_EXCEEDED, "limit")
+        self.answers[BULK_PEER] = CollectionFailure(ErrorCode.COMMAND_TIMEOUT, "timeout")
+        with self.assertRaises(CollectionFailure) as exc:
+            self.read()
+        self.assertEqual(exc.exception.code, ErrorCode.COMMAND_TIMEOUT)
+        self.assertEqual(self.written[-1], BULK_PEER)
+        self.assertEqual(self.builder.call_count, 2)
 
     def test_duplicate_status_rows_cannot_choose_between_media(self):
         lines = interface_status_table([("1", "", "Up"), ("1", "", "Down")])
