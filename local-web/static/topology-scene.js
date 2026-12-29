@@ -236,6 +236,7 @@ export function createScene(container, callbacks) {
   const models = new Map();
   let meshes = [], nodes = [], wires = [], frame = 0, ended = false;
   let graph, state, layout, width = 0, height = 0, fit = 0;
+  let restoreNode;
 
   function clearMeshes() {
     for (const mesh of meshes) {
@@ -246,6 +247,9 @@ export function createScene(container, callbacks) {
   }
 
   function rebuild(expanded) {
+    // Expanding a switch replaces its label. Restore keyboard focus only
+    // after placement, and only if the user hasn't moved on in the meantime.
+    restoreNode = labels.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null;
     clearMeshes();
     labels.replaceChildren();
     svg.replaceChildren();
@@ -410,6 +414,10 @@ export function createScene(container, callbacks) {
     for (const node of nodes) if (node.id===state.selectedNode) place(node,node.spots);
     for (const node of nodes) if (node.id!==state.selectedNode) place(node,node.spots);
     for (const wire of wires) if (wire.id!==state.selectedEdge) place(wire,wire.spots);
+    if (restoreNode && document.activeElement === document.body) {
+      nodes.find(node => node.id === restoreNode)?.tag.focus({preventScroll:true});
+    }
+    restoreNode = null;
   }
 
   function schedule() {

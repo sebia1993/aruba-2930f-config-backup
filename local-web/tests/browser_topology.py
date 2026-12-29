@@ -4,6 +4,7 @@ import os
 import secrets
 import sys
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
@@ -92,8 +93,151 @@ def mock_device(n, later):
     return device
 
 
+def explore(page, shots):
+    """Choosing a hidden AP must reveal its actual line, without another query."""
+    detail = page.locator("#topologyDetail")
+    scene = page.locator("#topologyScene")
+    switch_tag = scene.locator('[data-node-id="192.0.2.2"]')
+    switch_tag.focus()
+    switch_tag.press("Enter")
+    expect(switch_tag).to_have_attribute("aria-expanded", "false")
+    ap = detail.get_by_role("button", name="AP-201")
+    expect(ap).to_contain_text("한쪽 확인")
+    ap.click()
+    expect(scene.locator("button.chosen[data-edge-id]")).to_be_visible()
+    expect(scene.get_by_role("button", name="AP-201", exact=True)).to_be_visible()
+    switch_tag.press("Enter")
+    expect(switch_tag).to_be_focused()
+    expect(page.locator("#topologySummary")).to_contain_text("스위치 간 LLDP")
+    count = page.locator("#topologyMatches")
+    expect(count).to_contain_text("5 / 5")
+    search = page.locator("#topologySearch")
+    search.fill("ap-201")
+    expect(count).to_contain_text("1 / 5")
+    expect(detail).to_contain_text("AP-201")
+    expect(scene.locator("[data-edge-id]")).to_have_count(1)
+    expect(scene.locator("[data-node-id]")).to_have_count(2)
+    page.locator('nav a[href="#cable"]').click()
+    page.locator('nav a[href="#topology"]').click()
+    expect(search).to_have_value("ap-201")
+    expect(scene.locator("canvas")).to_have_count(1)
+    page.locator("#topologyList").click()
+    expect(page.locator("#topologyTable tr[data-edge]")).to_have_count(1)
+    page.locator("#topologyMedium").select_option("fiber")
+    expect(page.locator("#topologyEmpty")).to_be_visible()
+    expect(count).to_contain_text("0 / 5")
+    expect(detail).to_be_hidden()
+    if shots:
+        page.screenshot(path=str(Path(shots) / "topology-empty.png"), full_page=True)
+    page.locator("#topologyClear").click()
+    expect(page.locator("#topologyTable tr[data-edge]")).to_have_count(5)
+    page.locator("#topologyKind").select_option("switch")
+    page.locator("#topologyMedium").select_option("fiber")
+    expect(count).to_contain_text("2 / 5")
+    expect(detail.locator("table")).to_contain_text("J9150D")
+    page.locator("#topologyNext").click()
+    expect(detail.locator("table")).to_contain_text("J9151E")
+    page.locator("#topologyMap").click()
+    expect(scene.locator("button.chosen[data-edge-id]")).to_contain_text("10G-LR")
+    page.locator("#topologyPrev").click()
+    expect(detail).to_contain_text("J9150D")
+    search.fill("J9151e 50")
+    expect(count).to_contain_text("1 / 5")
+    expect(detail).to_contain_text("1310 nm")
+    page.evaluate("() => topologyTools.finish(null, true)")
+    expect(search).to_have_value("J9151e 50")
+    expect(detail).to_contain_text("1310 nm")
+    page.locator("#dismissStatus").click()
+    if shots:
+        page.screenshot(path=str(Path(shots) / "topology-search.png"), full_page=True)
+    page.locator("#topologyClear").click()
+
+
+def check_recovery(page, shots):
+    """Local filters and rendering failures never require fresh SSH results."""
+    detail = page.locator("#topologyDetail")
+    search = page.locator("#topologySearch")
+    count = page.locator("#topologyMatches")
+    expect(page.locator("#topologyKind")).to_be_hidden()
+    first_row = page.locator("#topologyTable tr[data-edge]").first
+    expect(first_row).to_be_in_viewport(ratio=1)
+    more = page.locator("#topologyMore")
+    more.tap()
+    page.locator("#topologyKind").select_option("ap")
+    more.tap()
+    expect(more).to_contain_text("1")
+    expect(count).to_contain_text("1 / 5")
+    page.locator("#topologyClear").tap()
+    expect(count).to_contain_text("5 / 5")
+    page.locator("#topologyJumpDetail").tap()
+    expect(page.locator("#topologyInspector")).to_be_focused()
+    page.locator("#topologyBack").tap()
+    expect(search).to_be_focused()
+    search.fill("192.0.2.2")
+    expect(count).to_contain_text("2 / 5")
+    page.locator("#topologyIssueJump").click()
+    page.locator("#topologyIssues button").first.click()
+    expect(detail).to_contain_text("SSH 접속 시간 초과")
+    expect(search).to_have_value("192.0.2.2")
+    page.locator("#topologyClear").click()
+    for width in (320, 375, 650, 680, 830, 1001, 1180, 1181, 1280, 1440):
+        page.set_viewport_size({"width": width, "height": 960})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+        for selector in (".topo-filters", "#topologyDetail", "#topologyTable"):
+            assert page.locator(selector).evaluate("el => el.scrollWidth <= el.clientWidth"), (
+                width,
+                selector,
+            )
+    snapshot = page.evaluate("async () => (await api('/api/topology')).snapshot")
+    fixture = deepcopy(snapshot)
+    fixture["edges"][0]["a"]["optic"]["tx"] = "0 dBm"
+    fixture["edges"][0]["b"]["optic"]["tx"] = ""
+    page.evaluate("result => topologyTools.finish(result, false)", fixture)
+    tx = detail.get_by_role("row").filter(has_text="송신 TX")
+    expect(tx.get_by_role("cell")).to_have_text(["0 dBm", "미확인"])
+    edge = fixture["edges"][0]
+    edge["a"]["optic"]["media"] = edge["b"]["optic"]["media"] = ""
+    page.evaluate("result => topologyTools.finish(result, false)", fixture)
+    media = detail.get_by_role("row").filter(has_text="지원 매체")
+    expect(media.get_by_role("cell")).to_have_text(["미확인", "미확인"])
+    edge["a"]["optic"] = edge["b"]["optic"] = None
+    edge["label"] = "10G 광"
+    page.evaluate("result => topologyTools.finish(result, false)", fixture)
+    module = detail.get_by_role("row").filter(has_text="지빅")
+    expect(module.get_by_role("cell")).to_have_text(["미확인", "미확인"])
+    fixture["nodes"] = [n for n in fixture["nodes"] if not n["external"] and not n["error"]]
+    fixture["edges"] = []
+    fixture["issues"] = []
+    page.evaluate("result => topologyTools.finish(result, false)", fixture)
+    expect(count).to_contain_text("0 / 0")
+    expect(detail.locator("table")).to_have_count(0)
+    for node in fixture["nodes"]:
+        node["error"] = "SSH 접속 시간 초과"
+        node["detail_retries"] = None
+    page.evaluate("result => topologyTools.finish(result, false)", fixture)
+    expect(count).to_contain_text("미확인")
+    expect(page.locator("#topologySummary")).not_to_contain_text("양쪽 확인 0")
+    if shots:
+        page.screenshot(path=str(Path(shots) / "topology-unavailable.png"), full_page=True)
+    page.evaluate("result => topologyTools.finish(result, false)", snapshot)
+    page.locator("#dismissStatus").click()
+    page.locator("#topologyMap").click()
+    search.fill("J9151E")
+    expect(count).to_contain_text("1 / 5")
+    page.locator("#topologyScene canvas").dispatch_event("webglcontextlost")
+    expect(page.locator("#topologyScene canvas")).to_have_count(0)
+    expect(page.locator("#topologyFallback")).to_be_visible()
+    expect(page.locator("#topologyTable tr[data-edge]")).to_have_count(1)
+    expect(detail).to_contain_text("J9151E")
+
+
 def exercise(browser, url, calls, *, fallback=False):
-    context = browser.new_context(viewport={"width": 1440, "height": 980}, locale="ko-KR")
+    context = browser.new_context(
+        viewport={"width": 1440, "height": 980},
+        locale="ko-KR",
+        has_touch=True,
+        reduced_motion="reduce",
+    )
     page = context.new_page()
     errors, remote = [], []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
@@ -117,6 +261,9 @@ def exercise(browser, url, calls, *, fallback=False):
         expect(page.locator("#topologyFallback")).to_be_visible()
         expect(table).to_contain_text("정보 불일치")
         expect(table).to_contain_text("10G-LR")
+        page.locator("#topologySearch").fill("J9151E")
+        expect(table.locator("tr[data-edge]")).to_have_count(1)
+        expect(page.locator("#topologyDetail")).to_contain_text("SSH 접속 시간 초과")
         # A second tab starts a new SSH session with the same username.
         other = page.context.new_page()
         other.goto(page.url)
@@ -126,6 +273,9 @@ def exercise(browser, url, calls, *, fallback=False):
         )
         page.evaluate("() => window.powerMonitoring.wake()")
         expect(page.locator("#topologyResults")).to_be_hidden(timeout=15000)
+        expect(page.locator("#topologySearch")).to_have_value("")
+        expect(table).to_be_empty()
+        expect(page.locator("#topologyDetail")).to_be_empty()
         other.close()
         assert len(calls) == took
     else:
@@ -150,6 +300,7 @@ def exercise(browser, url, calls, *, fallback=False):
         expect(page.locator("#topologyDetail")).to_contain_text("일괄 조회 완료 · 개별 재조회 없음")
         if shots:
             page.screenshot(path=str(Path(shots) / "topology-expanded.png"), full_page=True)
+        explore(page, shots)
         page.locator("#topologyReset").click()
         page.locator("#topologyList").click()
         expect(table).to_contain_text("PHONE-01")
@@ -168,6 +319,10 @@ def exercise(browser, url, calls, *, fallback=False):
         page.locator("#dismissStatus").click()
         if shots:
             page.screenshot(path=str(Path(shots) / "topology.png"), full_page=True)
+        page.locator("#topologyState").select_option("conflict")
+        expect(page.locator("#topologyDetail")).to_contain_text("LLDP 불일치")
+        expect(page.locator("#topologyMatches")).to_contain_text("1 / 5")
+        page.locator("#topologyClear").click()
         page.locator('button[data-node-id="192.0.2.2"]').click()
         expect(page.locator("#topologyDetail")).to_contain_text("지빅 0개 포트 · LLDP 1개 포트")
         if shots:
@@ -183,6 +338,7 @@ def exercise(browser, url, calls, *, fallback=False):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         if shots:
             page.screenshot(path=str(Path(shots) / "topology-list.png"), full_page=True)
+        check_recovery(page, shots)
         assert calls == [1, 2, 3, 4] * 2, calls
     assert not remote, remote
     assert not errors, errors
