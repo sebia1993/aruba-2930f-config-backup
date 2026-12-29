@@ -87,6 +87,34 @@ class TopologyJobsTest(unittest.TestCase):
             self.assertIsNone(self.jobs.topology_snapshot())
             self.assertIsNone(self.jobs.get(job["id"])["result"])
 
+    def test_switch_layout_identity_survives_timeout_but_not_replacement_or_session_change(self):
+        self.login()
+
+        def query(chassis):
+            response = dict(ip="192.0.2.1", ports=[], error="", chassis_id=chassis, model="2930F")
+            with patch("localweb.topology_collect.collect_switch", return_value=response) as read:
+                if chassis is None:
+                    read.side_effect = CollectionFailure(ErrorCode.TCP_TIMEOUT, "timer")
+                job = self.wait(self.jobs.submit("topology.query", {"targets": "192.0.2.1"}))
+            self.assertEqual(job["state"], "done", job["error"])
+            return job["result"]["nodes"][0]
+
+        original = "020000-000001"
+        key = query(original)["layout_key"]
+        for chassis in (None, None, "", "unknown", "000000-000000"):
+            failed = query(chassis)
+            self.assertNotIn("layout_key", failed)
+            self.assertEqual(failed["pending_layout_key"], key)
+            self.assertNotIn(original, json.dumps(failed))
+        self.assertEqual(query("02:00:00:00:00:01")["layout_key"], key)
+        query(None)
+        replacement = query("020000-000002")
+        self.assertNotIn("pending_layout_key", replacement)
+        self.assertNotEqual(replacement["layout_key"], key)
+        self.login()
+        self.assertNotIn("pending_layout_key", query(None))
+        self.assertNotEqual(query(original)["layout_key"], key)
+
     def test_late_cancel_cannot_restore_previous_account_snapshot(self):
         self.login()
         with patch(

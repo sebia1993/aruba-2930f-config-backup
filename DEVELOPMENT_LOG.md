@@ -1,5 +1,22 @@
 # 개발 기록
 
+## 2026-12-30 08:36 KST · PR #141 구성도 패널 참조 제한
+
+첫 후보 `a5175b853ee5acf816ff48f90c1c350166b5e19e`의 [CI 52635674744](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/52635674744)에서 Windows 두 작업과 표준 사용자 설치 검증 16개가 통과했다. 별도 CodeQL 검사에서 도구의 aria-controls 값을 받는 $ 호출에 경고가 발생했다. 기존 함수는 ID 조회만 수행한다. 직접 getElementById를 사용하고 구성도 내부의 패널만 열도록 제한했다. 잘못된 대상이 요약 영역을 숨기지 않는지 브라우저 시험에 추가했다. 새 후보를 다시 검증한다.
+
+## 2026-12-30 08:18 KST · 로컬 웹 v1.39.0 구성도 회귀 수정과 배포 준비
+
+- web-v1.38.0의 `bb81c40411f174e22ba47ca65cbc7a5abcb3fafb`에서 이어 온 구성도 진단·이력·경로·배치·내보내기에 [12개 회귀 조건과 검증 결과](docs/superpowers/plans/2026-12-30-2930f-regressions.md)를 추가했다. 기존 수동 수집, 장비 접속 범위와 설치 정책을 유지했다.
+- 로컬 웹의 `PYTHONPATH=core python -m unittest discover -s tests -p 'test_topology*.py'` 112건, Node 26건, `tests/browser_topology.py`와 `tests/browser_topology_layout.py`가 통과했다. 전체 웹 시험은 기존 macOS 제약으로 5건 오류와 3건 건너뜀이 남았다. 장비와 Windows 11 사용자 PC는 확인하지 않았다.
+- 배포 후보와 시험 병합본, 병합 후 main의 소스 SHA, Windows 검증 및 공개 파일 대조는 해당 PR과 CI의 실제 기록을 따른다. 일반 배포 파일은 기존 단일 EXE 형식을 유지한다.
+
+## 2026-12-30 07:43 KST · 구성도 장애 분석과 탐색 개발본
+
+로컬 웹 v1.38.0 `bb81c40411f174e22ba47ca65cbc7a5abcb3fafb`에서 수동 조회와 기존 SSH 절차를 유지했다. 점검 단서, 직전 수동 조회 비교, 경로·영향 추정, 장비 중심 보기, 위치 그룹·배치, 내보내기를 추가했다. 익명 CLI 자료를 기존 판정기로 재현하는 개발용 도구를 추가했다.
+
+- [작업지시서와 검증 근거](docs/superpowers/plans/2026-12-30-2930f-diagnostics.md)에 시험 방법과 실패·보완 결과를 기록했다. 구성도 Python 96건, Node 26건과 패키지 구성 시험 5건이 통과했다. macOS의 전체 웹 시험은 원본과 동일한 Windows 전용 오류 5건과 건너뜀 3건이 있다.
+- 브라우저 통합 시험과 합성 대규모 장면을 확인했다. Windows CI·실장비·사용자 PC는 미실행이며 배포 버전 및 정식 릴리스는 변경하지 않았다.
+
 ## 2026-12-30 06:32 KST · 로컬 웹 v1.38.0 구성도 연결 탐색과 양단 비교
 
 기준 커밋 `3a1c0ccce992f4a36a64abbf4b50dd93ee95099e`의 구성도에서 스위치 간 LLDP와 AP·단말을 포함한 연결을 구분했다. 현재 스냅샷의 검색과 비교만 변경하고 사용자 요청에 의한 수집 및 기존 SSH 제어는 유지했다.

@@ -18,6 +18,7 @@ from aruba2930f_backup.validation import (
 )
 
 from .topology_lldp import parse_lldp_batch, parse_lldp_counts
+from .topology_optics import diagnostics, power_reading
 
 
 def _cancelled(cancel):
@@ -133,9 +134,10 @@ def _local_device(output, ports):
 def _inventory(output, ports):
     """Only the intersection with the validated physical status table may trigger detail reads."""
     result = {}
-    if re.fullmatch(r"\s*No transceivers? (?:were )?found.*", output, re.I):
-        return result
+    if re.fullmatch(r"\s*No transceivers? (?:were )?found\b.*", output, re.I):
+        return result, False
     table = False
+    incomplete = False
     columns = []
     for line in output.splitlines():
         cells = line.replace("|", " ").split()
@@ -145,7 +147,7 @@ def _inventory(output, ports):
         if len(cells) in {4, 5} and all(set(cell) == {"-"} for cell in cells):
             columns = list(re.finditer("-+", line))
             continue
-        if len(cells) < 2 or cells[0] not in ports:
+        if not cells or cells[0] not in ports:
             continue
         port = cells[0]
         if port in result:
@@ -161,11 +163,22 @@ def _inventory(output, ports):
         result[port] = {
             key: _text(value)
             for key, value in zip(("type", "model", "serial"), cells[1:4], strict=False)
-            if value.lower() not in {"", "-", "--", "n/a", "unknown", "unsupported"}
+            if value.strip("-") and value.lower() not in {"n/a", "unknown", "unsupported"}
         }
-    if not table or (not columns and not result):
+        # A truncated row still identifies a validated physical port. Keep it
+        # for the batch and targeted retry, without inventing module fields.
+        if not result[port]:
+            incomplete = True
+    if not result:
+        # Even a complete ruler can be the final line of a truncated response.
         raise _invalid("지빅 목록을 확인하지 못했습니다.")
-    return result
+    # An active module interface missing from an otherwise valid inventory
+    # may be past a cut-off. Require port confirmation, as for duplicate rows.
+    for port in _optic_targets(ports):
+        if ports[port][0] == "Up" and port not in result:
+            result[port] = None
+            incomplete = True
+    return result, incomplete
 
 
 _DETAIL = {
@@ -194,7 +207,8 @@ def _detail(output, port):
     if headers != [port]:
         raise _invalid("지빅 상세 정보의 물리 포트가 일치하지 않습니다.")
     fields = {}
-    for line in output.splitlines():
+    lines = output.splitlines()
+    for line in lines:
         label, separator, value = line.partition(":")
         key = _DETAIL.get(" ".join(label.lower().replace("-", " ").split()))
         if key and separator:
@@ -203,6 +217,7 @@ def _detail(output, port):
             fields[key] = _text(value)
     if not fields.get("type") and not fields.get("model"):
         raise _invalid("지빅 상세 정보를 확인하지 못했습니다.")
+    fields["diagnostics"] = diagnostics(lines, fields)
     return fields
 
 
@@ -231,13 +246,6 @@ def _media(distance, kind):
     )
 
 
-def _power(value):
-    measurement = re.search(r"([+-]?\d+(?:\.\d+)?)\s*dBm\b", value, re.I)
-    if measurement:
-        return measurement[1] + " dBm"
-    return value if re.fullmatch(r"[\d.]+\s*mW", value, re.I) else ""
-
-
 def _optic(data):
     kind = _kind(data.get("type", ""))
     distance = data.get("distance", "").rstrip(",")
@@ -253,8 +261,9 @@ def _optic(data):
         "distance": distance,
         "media": _media(distance, kind),
         "diagnostic": data.get("diagnostic", ""),
-        "tx": _power(data.get("tx", "")),
-        "rx": _power(data.get("rx", "")),
+        "tx": power_reading(data.get("tx", "")),
+        "rx": power_reading(data.get("rx", "")),
+        **data.get("diagnostics", {}),
     }
 
 
@@ -485,11 +494,12 @@ def collect_switch(operations, target, credentials, cancel, *, on_progress=None)
         if not chassis_id or any(not local.get(p, ("", ""))[1] for p in ports):
             warnings.append("일부 로컬 LLDP 식별자를 확인하지 못했습니다.")
         try:
-            inventory = _inventory(bulk("inventory"), ports)
+            inventory, incomplete = _inventory(bulk("inventory"), ports)
         except CollectionFailure as exc:
             if exc.code is not ErrorCode.COMMAND_REJECTED:
                 raise
-            inventory = None
+            inventory, incomplete = None, True
+        if incomplete:
             warnings.append("지빅 목록 조회 실패")
         optics, pending_optics = {}, {}
         if inventory is None or inventory:

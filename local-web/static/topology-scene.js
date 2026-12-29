@@ -49,6 +49,9 @@ const CSS = `
   background:color-mix(in srgb,var(--wire,var(--teal)) 10%,var(--label));
 }
 .topo-world button:hover:not(:disabled) {background:var(--hover);z-index:2}
+.topo-world.editing button[data-switch] {cursor:move;border-style:dashed;border-color:var(--teal)}
+.topo-world.editing button[data-switch]:focus {z-index:3;outline:2px solid var(--teal);outline-offset:2px}
+.topo-world.dragging {cursor:move}
 `;
 
 // Model components are assembled once per class, then instanced across devices.
@@ -174,10 +177,14 @@ function label(id, name, detail, handler) {
 }
 
 // Routed in display pixels so parallel connections stay distinguishable.
-function curve(wire, a, b, height) {
+function curve(wire, a, b, width, height) {
+  // A quadratic cable's midpoint moves by half the control point offset.
+  // Compress all lanes together on resize so the outer paths remain selectable.
+  const available = Math.max(1,Math.min(width,height)-16);
+  const offset = wire.lane * Math.min(132,available/wire.outer);
   // A patch between two different ports on one switch is still an edge.
   if (a===b) {
-    const reach = Math.min(170,a.rx+77+Math.abs(wire.offset)*.32);
+    const reach = Math.min(170,a.rx+77+Math.abs(offset)*.32);
     const rise = (a.y<height/2?1:-1)*Math.min(186,a.ry+131);
     const path = `M${a.x} ${a.y} c${-reach} ${rise} ${reach} ${rise} 0 0`;
     wire.line.setAttribute('d',path);
@@ -190,7 +197,7 @@ function curve(wire, a, b, height) {
   const dx = b.x-a.x, dy = b.y-a.y;
   const length = Math.hypot(dx,dy) || 1;
   const bend = Math.abs(dy) < 30 ? -Math.sign(dx)*Math.min(90,length*.36) : 0;
-  const scale = (bend+wire.offset)/length;
+  const scale = (bend+offset)/length;
   // In narrow windows fan out before the label so adjacent branches do not
   // compete for the same space just below their common switch.
   const spread = Math.abs(dy)>100 ? Math.min(.73,Math.max(0,1.9-Math.abs(dx)/116)) : 0;
@@ -236,7 +243,8 @@ export function createScene(container, callbacks) {
   const models = new Map();
   let meshes = [], nodes = [], wires = [], frame = 0, ended = false;
   let graph, state, layout, width = 0, height = 0, fit = 0;
-  let restoreNode;
+  let restoreNode, drag, editedPress;
+  let spanX = 0, spanZ = 0, gapX = 0, gapZ = 0;
 
   function clearMeshes() {
     for (const mesh of meshes) {
@@ -265,6 +273,7 @@ export function createScene(container, callbacks) {
       const detail = error ? '조회 실패' : count ? (expanded.has(id)?'− ':'＋ ')+count : '';
       const tag = label(id,node.name || node.ip || '이름 미확인',detail,callbacks.onNode);
       tag.dataset.nodeId = id;
+      if (kind==='switch') tag.dataset.switch = '';
       if (error) tag.dataset.error = '';
       if (count) tag.setAttribute('aria-expanded',expanded.has(id));
       labels.append(tag);
@@ -300,6 +309,14 @@ export function createScene(container, callbacks) {
       const source = byId.get(a.node), target = byId.get(b.node);
       tag.title = [source.tag.firstChild.textContent+' '+(a.port||'?')+arrow+
         target.tag.firstChild.textContent+' '+(b.port||'?'),edge.label,caption.textContent].join(' · ');
+      if (edge.findings?.length) {
+        const level = edge.findings.some(item => !item.recent && item.level==='alarm') ? 'alarm' : 'warning';
+        for (const item of [tag,line]) {
+          item.classList.add('topo-flagged');
+          item.dataset.findingLevel = level;
+        }
+        tag.title += ' · ' + edge.findings.map(item => item.message).join(' · ');
+      }
       tag.setAttribute('aria-label',tag.title);
       if (target.kind !== 'switch') tag.classList.add('short');
       tag.append(caption);
@@ -311,13 +328,17 @@ export function createScene(container, callbacks) {
       return wire;
     });
     for (const group of parallel.values()) {
-      group.forEach((w,i) => w.offset = (i-(group.length-1)/2)*132*(w.a===group[0].a?1:-1));
+      const outer = (group.length-1)/2;
+      group.forEach((wire,i) => {
+        wire.lane = (i-outer)*(wire.a===group[0].a?1:-1);
+        wire.outer = outer || 1;
+      });
     }
   }
 
   // Read dimensions only after layout changes, never on each pointer movement.
   function measure() {
-    const max = Math.min(186,Math.max(78,width/layout.columns-10));
+    const max = Math.min(186,Math.max(width>=600?112:90,width/layout.columns-10));
     viewport.style.setProperty('--tag-width',max+'px');
     for (const item of [...nodes,...wires]) {
       item.tag.style.visibility = 'hidden';
@@ -326,6 +347,29 @@ export function createScene(container, callbacks) {
     for (const item of [...nodes,...wires]) {
       item.w = item.tag.offsetWidth;
       item.h = item.tag.offsetHeight;
+    }
+  }
+
+  // Positions are fractions of the usable ground plane at the default camera
+  // angle, independent of the current orbit, zoom and viewport pixel density.
+  function placeModels() {
+    for (const node of nodes) {
+      const pos = node.kind==='switch' && state.positions?.[node.id];
+      if (Array.isArray(pos) && pos.length===2 && pos.every(v => Number.isFinite(v) && v>=0 && v<=1)) {
+        node.point.set((pos[0]-.5)*spanX,0,(pos[1]-.5)*spanZ);
+      } else {
+        node.point.set(node.grid.x*gapX,0,node.grid.z*gapZ);
+      }
+    }
+    updateModels();
+  }
+
+  function updateModels() {
+    const matrix = new Matrix4();
+    for (const mesh of meshes) {
+      mesh.userData.points.forEach((pt,i) => mesh.setMatrixAt(i,matrix.makeTranslation(pt)));
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
     }
   }
 
@@ -338,6 +382,7 @@ export function createScene(container, callbacks) {
     }
     if (!fit) reset = true;
     const changed = width!==w || height!==h;
+    if (drag && (reset || changed)) finishDrag(false);
     width = w;
     height = h;
     if (changed) {
@@ -348,15 +393,11 @@ export function createScene(container, callbacks) {
     const cols = layout.columns-1, rows = layout.rows-1;
     fit = Math.max(.1,Math.min(44,(w-20)/(5.5*cols+4.9),(h-86)/(4.8*rows+2.55)));
     // Use vertical space in narrow windows even when hardware must be small.
-    const gapX = Math.min(8, (w-20-fit*4.9)/Math.max(1,cols)/fit);
-    const gapZ = Math.min(282, (h-86-fit*2.55)/Math.max(1,rows)) / (.758*fit);
-    for (const node of nodes) node.point.set(node.grid.x*gapX,0,node.grid.z*gapZ);
-    const matrix = new Matrix4();
-    for (const mesh of meshes) {
-      mesh.userData.points.forEach((pt,i) => mesh.setMatrixAt(i,matrix.makeTranslation(pt)));
-      mesh.instanceMatrix.needsUpdate = true;
-      mesh.computeBoundingSphere();
-    }
+    spanX = Math.max(.1,(w-20)/fit-4.9);
+    spanZ = Math.max(.1,((h-86)/fit-2.55)/.758);
+    gapX = Math.min(8,spanX/Math.max(1,cols));
+    gapZ = Math.min(282/(.758*fit),spanZ/Math.max(1,rows));
+    placeModels();
     camera.left = -w/2;
     camera.right = w/2;
     camera.top = h/2;
@@ -381,19 +422,31 @@ export function createScene(container, callbacks) {
 
     // Prefer the selected item. Hide colliding secondary labels until zoomed.
     const occupied = [];
-    function place(item,candidates) {
+    function place(item,priority=false) {
       const {tag,w,h} = item;
-      for (const {x,y} of candidates) {
-        if (x<0 || y<0 || x>width || y>height || w>width || h>height) continue;
+      let fallback;
+      function show(rect) {
+        occupied.push(rect);
+        tag.style.transform = `translate(${rect.left}px,${rect.top}px)`;
+        tag.style.visibility = 'visible';
+      }
+      for (const {x,y} of item.spots) {
+        if (item!==active && (x<0 || y<0 || x>width || y>height || w>width || h>height)) continue;
         const left = Math.max(5,Math.min(width-w-5,Math.round(x-w/2)));
         const top = Math.max(5,Math.min(height-h-5,Math.round(y-h/2)));
+        if (priority) fallback ??= {left,top,right:left+w,bottom:top+h};
         if (occupied.some(r => left+w+4>r.left && left<r.right+4 && top+h+4>r.top && top<r.bottom+4)) continue;
-        occupied.push({left,top,right:left+w,bottom:top+h});
-        tag.style.transform = `translate(${left}px,${top}px)`;
-        tag.style.visibility = 'visible';
-        return;
+        return show({left,top,right:left+w,bottom:top+h});
       }
-      tag.style.visibility = 'hidden';
+      if (fallback) return show(fallback);
+      if (state.editing && item.kind==='switch') {
+        // Keep an occluded switch in the tab order. On focus it takes
+        // precedence and receives its visible, projected label again.
+        tag.style.transform = 'translate(-120%,0)';
+        tag.style.visibility = 'visible';
+      } else {
+        tag.style.visibility = 'hidden';
+      }
     }
     const projected = new Vector3();
     for (const node of nodes) {
@@ -407,13 +460,16 @@ export function createScene(container, callbacks) {
       node.spots = [{x,y:y+gap},{x,y:y-gap}];
     }
     for (const wire of wires) {
-      const sample = curve(wire,wire.a,wire.b,height);
+      const sample = curve(wire,wire.a,wire.b,width,height);
       wire.spots = [.5,.42,.58,.32,.68,.24,.76].map(sample);
     }
-    for (const wire of wires) if (wire.id===state.selectedEdge) place(wire,wire.spots);
-    for (const node of nodes) if (node.id===state.selectedNode) place(node,node.spots);
-    for (const node of nodes) if (node.id!==state.selectedNode) place(node,node.spots);
-    for (const wire of wires) if (wire.id!==state.selectedEdge) place(wire,wire.spots);
+    // A label that becomes hidden mid-keystroke would lose keyboard focus.
+    const active = state.editing && (drag?.node || nodes.find(n => n.tag===document.activeElement));
+    if (active) place(active,true);
+    for (const wire of wires) if (wire.id===state.selectedEdge) place(wire,!active);
+    for (const node of nodes) if (node!==active && node.id===state.selectedNode) place(node,!active);
+    for (const node of nodes) if (node!==active && node.id!==state.selectedNode) place(node);
+    for (const wire of wires) if (wire.id!==state.selectedEdge) place(wire);
     if (restoreNode && document.activeElement === document.body) {
       nodes.find(node => node.id === restoreNode)?.tag.focus({preventScroll:true});
     }
@@ -428,13 +484,101 @@ export function createScene(container, callbacks) {
   }
 
   let press;
+  function hitNode(e) {
+    const rect = viewport.getBoundingClientRect();
+    const x = e.clientX-rect.left, y = e.clientY-rect.top;
+    return nodes.find(n => Math.abs(x-n.x)<=n.rx && Math.abs(y-n.y)<=n.ry);
+  }
+
+  function move(node,origin,dx,dy) {
+    // Unproject the screen displacement and intersect the camera ray with
+    // the y=0 plane. Polar limits prevent a ray parallel to the ground.
+    const delta = new Vector3(2*dx/width,-2*dy/height,0).unproject(camera)
+      .sub(new Vector3().unproject(camera));
+    const ray = camera.getWorldDirection(new Vector3());
+    delta.addScaledVector(ray,-delta.y/ray.y);
+    const clamp = fraction => Math.min(1,Math.max(0,fraction));
+    const x = clamp(.5+(origin.x+delta.x)/spanX);
+    const y = clamp(.5+(origin.z+delta.z)/spanZ);
+    node.point.set((x-.5)*spanX,0,(y-.5)*spanZ);
+    updateModels();
+    schedule();
+    return [x,y];
+  }
+
+  function finishDrag(commit) {
+    if (!drag) return;
+    const {pointerId,node,position,origin} = drag;
+    drag = null;
+    window.removeEventListener('keydown',escapeDrag,true);
+    viewport.classList.remove('dragging');
+    if (viewport.hasPointerCapture(pointerId)) viewport.releasePointerCapture(pointerId);
+    if (!commit) {
+      node.point.copy(origin);
+      updateModels();
+      schedule();
+    } else if (position) {
+      callbacks.onMove(node.id,position);
+    } else {
+      callbacks.onNode(node.id);
+    }
+  }
+  function escapeDrag(e) {
+    if (e.key!=='Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    finishDrag(false);
+  }
+
+  // Intercept only the edited switch, before OrbitControls sees the press.
+  // A touch tap may generate a label click even after pointer capture.
+  viewport.addEventListener('pointerdown',e => {
+    editedPress = false;
+    if (!state?.editing || !e.isPrimary || e.button!==0 || !spanX || drag) return;
+    const tag = e.target.closest('button');
+    const node = tag ? nodes.find(n => n.tag===tag) : hitNode(e);
+    if (node?.kind!=='switch') return;
+    e.stopImmediatePropagation();
+    e.preventDefault();
+    editedPress = true;
+    press = null;
+    viewport.setPointerCapture(e.pointerId);
+    drag = {pointerId:e.pointerId,x:e.clientX,y:e.clientY,node,origin:node.point.clone()};
+    window.addEventListener('keydown',escapeDrag,true);
+    node.tag.focus({preventScroll:true});
+    schedule();
+  },true);
+  viewport.addEventListener('click',e => {
+    if (editedPress && e.detail>0) e.stopPropagation();
+  },true);
+  viewport.addEventListener('pointermove',e => {
+    if (drag?.pointerId!==e.pointerId) return;
+    const dx = e.clientX-drag.x, dy = e.clientY-drag.y;
+    if (!drag.position && Math.hypot(dx,dy)<=5) return;
+    viewport.classList.add('dragging');
+    drag.position = move(drag.node,drag.origin,dx,dy);
+  });
+  for (const event of ['pointerup','pointercancel','lostpointercapture']) {
+    viewport.addEventListener(event,e => {
+      if (drag?.pointerId===e.pointerId) finishDrag(event==='pointerup');
+    });
+  }
+  const arrows = {ArrowLeft:[-1,0], ArrowRight:[1,0], ArrowUp:[0,-1], ArrowDown:[0,1]};
+  labels.addEventListener('focusin',() => { if (state.editing) schedule(); });
+  labels.addEventListener('focusout',() => { if (state.editing) schedule(); });
+  labels.addEventListener('keydown',e => {
+    if (!state.editing || !spanX || drag || e.altKey || e.ctrlKey || e.metaKey || !arrows[e.key]) return;
+    const node = nodes.find(n => n.tag===e.target && n.kind==='switch');
+    if (!node) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const [dx,dy] = arrows[e.key], step = e.shiftKey ? 32 : 8;
+    callbacks.onMove(node.id,move(node,node.point,dx*step,dy*step));
+  });
   viewport.addEventListener('pointerdown',e => {
     press = null;
     if (!e.isPrimary || e.button!==0) return;
-    const rect = viewport.getBoundingClientRect();
-    const x = e.clientX-rect.left, y = e.clientY-rect.top;
-    const node = nodes.find(n => Math.abs(x-n.x)<=n.rx && Math.abs(y-n.y)<=n.ry);
-    press = {x:e.clientX,y:e.clientY,node,wire:e.target.dataset.wireId};
+    press = {x:e.clientX,y:e.clientY,node:hitNode(e),wire:e.target.dataset.wireId};
   });
   viewport.addEventListener('pointerup',e => {
     const start = press;
@@ -458,14 +602,29 @@ export function createScene(container, callbacks) {
       const expanded = new Set(settings.expanded);
       const reset = graph!==next || state.expanded.length!==expanded.size ||
         state.expanded.some(id => !expanded.has(id));
+      const positionsChanged = state?.positions!==settings.positions;
+      if (drag && (reset || positionsChanged || !settings.editing)) finishDrag(false);
       graph = next;
-      state = settings;
+      state = {...settings};
       viewport.classList.toggle('light',state.theme==='light');
+      viewport.classList.toggle('editing',Boolean(state.editing));
       if (reset) {
         rebuild(expanded);
         resize(true);
+      } else if (positionsChanged && spanX) {
+        placeModels();
       }
-      for (const node of nodes) node.tag.classList.toggle('chosen',node.id===state.selectedNode);
+      for (const node of nodes) {
+        node.tag.classList.toggle('chosen',node.id===state.selectedNode);
+        if (node.kind!=='switch') continue;
+        if (state.editing) {
+          node.tag.setAttribute('aria-keyshortcuts',Object.keys(arrows).join(' '));
+          node.tag.setAttribute('aria-description','방향키로 이동하고 Shift를 함께 누르면 크게 이동합니다.');
+        } else {
+          node.tag.removeAttribute('aria-keyshortcuts');
+          node.tag.removeAttribute('aria-description');
+        }
+      }
       for (const wire of wires) {
         const chosen = wire.id===state.selectedEdge;
         wire.line.classList.toggle('chosen',chosen);
@@ -477,6 +636,7 @@ export function createScene(container, callbacks) {
     destroy() {
       if (ended) return;
       ended = true;
+      finishDrag(false);
       observer.disconnect();
       cancelAnimationFrame(frame);
       controls.removeEventListener('change',schedule);

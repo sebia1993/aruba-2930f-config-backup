@@ -1,0 +1,19 @@
+.topo-export-status { margin:0; color:var(--ink); font-size:13px; overflow-wrap:anywhere }
+.topo-export-status:not(:empty) { margin-top:8px }
+/* Only the explicit report print action adds this section to the page. */
+#topologyPrint { display:none }
+@media print {
+  body:has(> #topologyPrint) { color-scheme:light; background:white; color:#132e40 }
+  body:has(> #topologyPrint) > :not(#topologyPrint) { display:none !important }
+  #topologyPrint { display:block; font-size:10pt }
+  #topologyPrint h1 { font-size:17pt }
+  #topologyPrint table { width:100%; table-layout:fixed; font-size:9pt }
+  #topologyPrint th,#topologyPrint td {
+    position:static; text-align:left; padding:8pt; white-space:normal;
+    color:inherit; background:white; overflow-wrap:anywhere; vertical-align:top;
+    border-bottom:1px solid #7a929f;
+  }
+  #topologyPrint th { border-top:2px solid #14535e }
+  #topologyPrint tr { break-inside:avoid }
+  #topologyPrint b { display:block; margin-bottom:3pt }
+}

@@ -148,3 +148,74 @@
 @media(max-width:380px) {
   .sidebar nav a { font-size:10px }
 }
+
+/* Snapshot tools share a single disclosure row to leave room for the scene. */
+.topo-tools {
+  display:flex; align-items:center; padding:6px 12px; gap:4px; flex-wrap:wrap;
+  border-bottom:1px solid var(--stroke); background:var(--surface);
+}
+.topo-tools button {
+  display:inline-flex; align-items:center; justify-content:center; gap:7px; font-weight:600;
+  padding:6px 10px; font-size:13px; border-color:transparent; color:var(--muted); background:transparent;
+}
+.topo-tools svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+.topo-tools button:is(:hover,[aria-expanded=true]) { color:var(--teal); background:var(--active) }
+.topo-tools button[aria-controls=topologyExports] { margin-left:auto }
+.topo-tools b:not(:empty) { padding:0 6px; border-radius:5px; color:var(--teal); background:var(--active); font-size:12px; font-variant-numeric:tabular-nums }
+.topo-tools b:empty { display:none }
+#topologyFindingCount { color:var(--topo-warn) }
+.topo-panel { padding:12px 16px; border-bottom:1px solid var(--stroke); background:var(--field) }
+.topo-line { display:flex; align-items:end; flex-wrap:wrap; gap:8px }
+.topo-line label { flex:1 1 155px }
+.topo-line :is(select,input) { min-width:0; max-width:100%; height:38px; padding:6px 10px; background:var(--surface); color:var(--ink) }
+.topo-line + p { margin-top:10px }
+.topo-notes { max-height:210px; overflow:auto; display:grid; gap:5px }
+.topo-notes:not(:empty) { margin-top:10px }
+.topo-notes > * {
+  display:grid; text-align:left; grid-template-columns:70px minmax(150px,1fr) 2fr; align-items:center; gap:6px;
+  padding:9px 12px; border:1px solid var(--stroke); border-radius:7px; background:var(--surface);
+  white-space:normal; font-size:13px; font-weight:400; overflow-wrap:anywhere;
+}
+.topo-notes span,.topo-muted { color:var(--muted) }
+#topologyScope {
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  background:var(--active); color:var(--teal); padding:6px 16px; font-size:13px; font-weight:600;
+}
+#topologyUnscope { flex:none }
+.topo-world .link-tag.topo-flagged:not([data-state=conflict]) b::before { content:'⚠ '; color:var(--topo-warn) }
+.topo-world .link-tag[data-finding-level=alarm] b::before { color:var(--topo-alert) }
+.topo-evidence { padding:7px 9px; background:var(--field); border-radius:4px; border-left:3px solid }
+.topo-evidence strong { margin-right:8px }
+@media screen {
+  #topologyResults.topo-wide { position:fixed; inset:0; z-index:50; margin:0; overflow:auto; border:0; border-radius:0; background:var(--surface) }
+  body:has(#topologyResults.topo-wide) { overflow:hidden }
+  .topo-wide #topologyScene { height:max(440px,calc(100dvh - 280px)) }
+  .topo-wide :is(#topologyInspector,#topologyTable) { max-height:max(540px,calc(100dvh - 176px)) }
+}
+@media(max-width:1050px) {
+  .topo-tools { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); padding:4px 8px }
+  .topo-tools button[aria-controls=topologyExports] { margin:0 }
+  .topo-notes > * { grid-template-columns:65px minmax(0,1fr) }
+  .topo-notes span { grid-column:1/-1 }
+}
+@media(max-width:650px) {
+  .topo-tools { gap:2px; padding:4px }
+  .topo-tools button { padding:4px; gap:4px; font-size:12px; white-space:normal }
+  .topo-panel { padding:10px }
+  .topo-line :is(select,input) { height:44px }
+  .topo-line button { flex:1 0 100% }
+  .topo-notes > * { padding:7px 9px; font-size:12px }
+  .topo-mapbar span { flex-basis:100% }
+}
+@media(max-width:400px) {
+  .topo-tools svg { display:none }
+}
+
+#topologyFocus { width:clamp(160px,16vw,270px); min-width:0; max-width:100%; font-size:13px; padding:6px 8px }
+#topologyImpact { padding:8px 16px; border-bottom:1px solid var(--stroke); font-size:13px }
+#topologyImpact summary { color:var(--teal) }
+#topologyImpact div { display:grid; grid-template-columns:65px minmax(0,1fr); gap:5px 12px; margin:8px 0; max-height:160px; overflow:auto }
+#topologyImpact span { color:var(--muted) }
+@media(max-width:650px) {
+  #topologyFocus { width:100%; min-height:44px }
+}

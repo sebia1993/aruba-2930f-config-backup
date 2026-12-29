@@ -1,5 +1,6 @@
 """Run a single device operation at a time; retain only summaries and download handles on disk."""
 
+import hmac
 import json
 import re
 import secrets
@@ -25,6 +26,8 @@ from .ping_path import TraceQueue
 from .ping_tools import PingAccountRequired, PingPlan
 from .port_tools import group_targets
 from .power_history import PowerHistory, sampled_rows
+from .topology_changes import compare as compare_topology
+from .topology_graph import _key as _chassis_key
 
 ACTIONS = frozenset(
     [
@@ -170,6 +173,7 @@ class Jobs:
         self.busy_workspace = None
         self.port_view = None
         self._topology = None
+        self._layout_secret = secrets.token_bytes(32)
         self.active = None
         self.closing = False
         self.cancel_event = None
@@ -1075,6 +1079,20 @@ class Jobs:
                 history.append(item)
             return history
 
+    def _bind_switch_layouts(self, previous, result):
+        """Keep edits pending on timeout. Never reuse an address as proof of identity."""
+        prior = {n["id"]: n for n in previous["nodes"]} if previous else {}
+        for node in result["nodes"]:
+            if node["external"]:
+                continue
+            if not node["error"] and (chassis := _chassis_key(node["chassis_id"])):
+                # Keep raw identifiers out of browser storage and scope keys to this session.
+                identity = json.dumps([node["id"], chassis]).encode()
+                node["layout_key"] = hmac.digest(self._layout_secret, identity, "sha256").hex()
+            elif old := prior.get(node["id"]):
+                if pending := old.get("layout_key") or old.get("pending_layout_key"):
+                    node["pending_layout_key"] = pending
+
     def topology_snapshot(self):
         """Last completed manual read for this SSH session, independent of monitoring."""
         with self.lock:
@@ -1224,6 +1242,10 @@ class Jobs:
                 result = self.controls.dispatch_queued(action, body, cancel)
             else:
                 result = service.dispatch(action, body, cancel)
+            if action == "topology.query" and not cancel.is_set():
+                previous = self.topology_snapshot()
+                self._bind_switch_layouts(previous, result)
+                result["changes"] = compare_topology(previous, result)
             # A successful session mutation has already taken effect. Do not retain
             # observations from the previous credentials on a late cancel.
             if cancel.is_set() and action not in SESSION_CHANGES:
@@ -1455,6 +1477,8 @@ class Jobs:
                     if action == "topology.query":
                         result["jobId"] = key
                         self._topology = result
+                    else:
+                        self._layout_secret = secrets.token_bytes(32)
                 self.recent[key].update(state=state, finished=finished, result=result, error=error)
                 self.active = self.cancel_event = self.busy_workspace = None
                 if outcome:
