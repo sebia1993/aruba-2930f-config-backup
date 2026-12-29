@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/static/port-links.css">
   <link rel="stylesheet" href="/static/backup-tools.css">
   <link rel="stylesheet" href="/static/topology.css">
+  <link rel="stylesheet" href="/static/topology-export.css">
   <script src="/static/power-matrix.js" defer></script>
   <script src="/static/app.js" defer></script>
   <script src="/static/port-tools.js" defer></script>
@@ -25,6 +26,8 @@
   <script src="/static/ping-path.js" defer></script>
   <script src="/static/backup-tools.js" defer></script>
   <script src="/static/lan.js" defer></script>
+  <script src="/static/topology-insights.js" defer></script>
+  <script src="/static/topology-export.js" defer></script>
   <script src="/static/topology.js" defer></script>
 </head>
 <body>
@@ -164,6 +167,68 @@
             <button type="button" id="topologyList" aria-pressed="false">연결 목록</button>
           </div>
         </header>
+        <div class="topo-tools" aria-label="구성도 분석 도구" role="group">
+          <button type="button" aria-controls="topologyFindings" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>점검 단서 <b id="topologyFindingCount"></b>
+          </button>
+          <button type="button" aria-controls="topologyChanges" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><path d="M3 5v5h5M3.5 10a9 9 0 1 1 2 8M12 7v5l3 2"/></svg>변경 이력 <b id="topologyChangeCount"></b>
+          </button>
+          <button type="button" aria-controls="topologyPaths" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M9 6h7a3 3 0 0 1 0 6H8a3 3 0 0 0 0 6h7"/></svg>경로·영향
+          </button>
+          <button type="button" aria-controls="topologyGroups" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><path d="M12 22S4 14 4 9a8 8 0 1 1 16 0c0 5-8 13-8 13Z"/><circle cx="12" cy="9" r="3"/></svg>위치 그룹
+          </button>
+          <button type="button" aria-controls="topologyExports" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>내보내기
+          </button>
+          <button type="button" id="topologyWide" aria-pressed="false">
+            <svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5"/></svg><span>전체 화면</span>
+          </button>
+        </div>
+        <section class="topo-panel" id="topologyFindings" aria-label="점검 단서" hidden>
+          <p class="hint" id="topologyFindingHint"></p>
+          <div class="topo-notes"></div>
+        </section>
+        <section class="topo-panel" id="topologyChanges" aria-label="직전 수동 조회와 비교" hidden>
+          <p class="hint" id="topologyChangeHint"></p>
+          <div class="topo-notes"></div>
+        </section>
+        <section class="topo-panel" id="topologyPaths" aria-label="연결 경로와 영향 범위" hidden>
+          <div class="topo-line">
+            <label>기준 스위치<select id="topologyStart"></select></label>
+            <label>분석 방식<select id="topologyMode">
+              <option value="path">경로 찾기</option>
+              <option value="impact">스위치 제외 시 영향</option>
+              <option value="near">직접 연결</option>
+            </select></label>
+            <label id="topologyEndLabel"><span>도착 장비</span><select id="topologyEnd"></select></label>
+            <button type="button" class="primary" id="topologyTrace">분석하기</button>
+          </div>
+          <p class="hint">전체 조회 결과에서 한쪽 LLDP도 포함하고 조회 실패·불일치·Down 구간은 제외합니다. 실제 전달 경로와 장애 여부는 확인할 수 없습니다.</p>
+        </section>
+        <section class="topo-panel" id="topologyGroups" aria-label="위치 그룹" hidden>
+          <div class="topo-line">
+            <label>스위치<select id="topologyGroupNode"></select></label>
+            <label>사업장<input id="topologySite" maxlength="32" autocomplete="off"></label>
+            <label>건물<input id="topologyBuilding" maxlength="32" autocomplete="off"></label>
+            <label>층<input id="topologyFloor" maxlength="20" autocomplete="off"></label>
+            <button type="button" id="topologySaveGroup">저장</button>
+            <label>위치 필터<select id="topologyGroupFilter"></select></label>
+          </div>
+          <p class="hint" id="topologyGroupHint">직접 입력한 위치입니다. 이 탭의 현재 세션에서만 유지되며 모두 비워 저장하면 해제됩니다.</p>
+        </section>
+        <section class="topo-panel" id="topologyExports" aria-label="연결 내보내기" hidden>
+          <div class="topo-actions">
+            <button type="button" id="topologyPng">PNG 저장</button>
+            <button type="button" id="topologyPdf">인쇄·PDF</button>
+            <button type="button" id="topologyExcel">Excel 저장</button>
+            <span class="hint">현재 조건의 연결만 포함합니다. PNG 연결도는 최대 64개입니다.</span>
+          </div>
+        </section>
+        <div id="topologyScope" hidden><span role="status"></span><button type="button" id="topologyUnscope">분석 해제</button></div>
+        <details id="topologyImpact" hidden><summary></summary><div></div></details>
         <div class="topo-filters" role="search" aria-label="조회한 연결에서 찾기">
           <div class="topo-search">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
@@ -192,11 +257,15 @@
           <div class="topo-visual">
             <div id="topologyMapWrap">
               <div class="topo-mapbar">
-                <span class="hint">연결 기준 자동 배치 · 실제 위치 미확인</span>
+                <span id="topologyLayoutNote" class="hint">연결 기준 자동 배치 · 실제 위치 미확인</span>
+                <select id="topologyFocus" aria-label="스위치 중심으로 연결 좁히기" hidden></select>
+                <button type="button" id="topologyArrange">배치 편집</button>
+                <button type="button" id="topologySaveLayout" hidden>배치 저장</button>
+                <button type="button" id="topologyAuto" hidden>자동 배치</button>
                 <button type="button" id="topologyReset">시점 초기화</button>
               </div>
               <div id="topologyScene" role="group" aria-label="스위치와 연결선"></div>
-              <div class="topo-controls hint">드래그로 회전 · Shift + 드래그로 이동 · 휠 또는 두 손가락으로 확대</div>
+              <div class="topo-controls hint" id="topologyGestures">드래그로 회전 · Shift + 드래그로 이동 · 휠 또는 두 손가락으로 확대</div>
             </div>
             <div id="topologyTable" hidden></div>
           </div>

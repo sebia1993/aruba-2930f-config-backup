@@ -7,14 +7,13 @@ import re
 import sqlite3
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import accumulate
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from openpyxl import Workbook
-
+from .excel import export_book as _export_book
 from .ping_analysis_nms import KST, ensure_nms, import_alarms
 from .ping_files import append_inventory_sheet
 from .ping_long_store import sample_category
@@ -925,23 +924,6 @@ def _path_export(db, run):
                 hop.get("ip"),
                 hop.get("rttMs"),
             ]
-
-
-@contextmanager
-def _export_book():
-    book = Workbook(write_only=True)
-    try:
-        yield book
-    finally:
-        # The pinned OpenPyXL version otherwise keeps incomplete worksheet XML until process exit.
-        for ws in book.worksheets:
-            writer = ws._writer
-            if writer and Path(writer.out).is_file():
-                with suppress(Exception):
-                    ws.close()
-                with suppress(OSError, ValueError):
-                    writer.cleanup()
-        book.close()
 
 
 @contextmanager

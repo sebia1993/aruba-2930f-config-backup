@@ -41,7 +41,7 @@ except Exception as error:
     # before any listener or device job can start.
     _RUNTIME_IMPORT_ERROR = error
 
-VERSION = "1.38.0"
+VERSION = "1.39.0"
 STATIC = {
     "/": "index.html",
     "/matrix": "matrix.html",
@@ -56,6 +56,9 @@ STATIC = {
             "embed.css",
             "embed.js",
             "port-tools.js",
+            "topology-insights.js",
+            "topology-export.js",
+            "topology-export.css",
             "topology.js",
             "topology.css",
             "topology-scene.js",
@@ -496,6 +499,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._submit_job(data.get("action"), data.get("body"))
             elif re.fullmatch("/api/manual-receipts/" + KEY + "/close", path):
                 self._lookup_receipt(path.split("/")[3], close_missing=True)
+            elif path == "/api/topology/export":
+                from localweb.topology_export import topology_excel
+
+                report = topology_excel(app.jobs, data)
+                self._headers(
+                    200,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    len(report),
+                    **{"Content-Disposition": 'attachment; filename="topology.xlsx"'},
+                )
+                self.wfile.write(report)
             elif path == "/api/targets/preview":
                 from localweb.operations import parse_target_preview
 

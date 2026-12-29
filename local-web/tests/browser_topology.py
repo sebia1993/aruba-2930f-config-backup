@@ -12,12 +12,16 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from browser_qa import enter_ssh_credentials
+from browser_topology_export import check_expired_exports, check_exports
+from browser_topology_insights import check_changes, check_insights
 from playwright.sync_api import expect, sync_playwright
 
 from aruba2930f_backup.models import CollectionFailure, ErrorCode
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from localweb.topology_changes import compare  # noqa: E402
+from test_topology_changes import snapshot as topology_snapshot  # noqa: E402
 from test_topology_graph import iface, neighbor, switch  # noqa: E402
 
 if os.name == "nt":
@@ -153,6 +157,38 @@ def explore(page, shots):
     page.locator("#topologyClear").click()
 
 
+def check_coverage(page, snapshot, shots):
+    summary = page.locator("#topologySummary")
+    count = page.locator("#topologyMatches")
+    hint = page.locator("#topologyChangeHint")
+    empty = topology_snapshot(switch(1, *(iface(str(i)) for i in range(1, 4))))
+    for errors in (0, 1, 3):
+        graph = topology_snapshot(
+            switch(
+                1,
+                *(
+                    iface(str(i), lldp_status="error" if i <= errors else "empty")
+                    for i in range(1, 4)
+                ),
+            )
+        )
+        graph.update(jobId=snapshot["jobId"], changes=compare(empty, graph))
+        page.evaluate("result => topologyTools.finish(result, false)", graph)
+        expect(count).to_contain_text("미확인" if errors == 3 else "0 / 0")
+        if not errors:
+            expect(hint).to_contain_text("확인된 변경 없음")
+            continue
+        expect(summary).to_contain_text(f"LLDP 조회 성공 {3 - errors} / 3포트")
+        expect(hint).to_contain_text("판단 보류")
+        expect(hint).not_to_contain_text("변경 없음")
+    expect(summary).not_to_contain_text("양쪽 확인 0")
+    expect(page.locator("#topologyTable")).to_contain_text("LLDP 조회 실패")
+    if shots:
+        page.locator("[aria-controls=topologyChanges]").click()
+        page.screenshot(path=str(Path(shots) / "topology-lldp-failed.png"), full_page=True)
+        page.locator("[aria-controls=topologyChanges]").click()
+
+
 def check_recovery(page, shots):
     """Local filters and rendering failures never require fresh SSH results."""
     detail = page.locator("#topologyDetail")
@@ -189,6 +225,7 @@ def check_recovery(page, shots):
                 selector,
             )
     snapshot = page.evaluate("async () => (await api('/api/topology')).snapshot")
+    check_coverage(page, snapshot, shots)
     fixture = deepcopy(snapshot)
     fixture["edges"][0]["a"]["optic"]["tx"] = "0 dBm"
     fixture["edges"][0]["b"]["optic"]["tx"] = ""
@@ -268,13 +305,16 @@ def exercise(browser, url, calls, *, fallback=False):
         other = page.context.new_page()
         other.goto(page.url)
         other.wait_for_function("() => ui.appReady")
-        other.evaluate(
-            "password => run('session.open', {username:'fixture', password})", secrets.token_hex(16)
-        )
+        page.evaluate("() => window.powerMonitoring.wake(60000)")
+        check_expired_exports(other)
+        expect(table.locator("tr[data-edge]")).to_have_count(1)
         page.evaluate("() => window.powerMonitoring.wake()")
         expect(page.locator("#topologyResults")).to_be_hidden(timeout=15000)
         expect(page.locator("#topologySearch")).to_have_value("")
         expect(table).to_be_empty()
+        expect(page.locator("#topologyChanges .topo-notes")).to_be_empty()
+        expect(page.locator("#topologyFindings .topo-notes")).to_be_empty()
+        assert not page.evaluate("sessionStorage.getItem('2930f.topology.view')")
         expect(page.locator("#topologyDetail")).to_be_empty()
         other.close()
         assert len(calls) == took
@@ -301,6 +341,8 @@ def exercise(browser, url, calls, *, fallback=False):
         if shots:
             page.screenshot(path=str(Path(shots) / "topology-expanded.png"), full_page=True)
         explore(page, shots)
+        check_insights(page, shots)
+        check_exports(page, shots)
         page.locator("#topologyReset").click()
         page.locator("#topologyList").click()
         expect(table).to_contain_text("PHONE-01")
@@ -319,6 +361,7 @@ def exercise(browser, url, calls, *, fallback=False):
         page.locator("#dismissStatus").click()
         if shots:
             page.screenshot(path=str(Path(shots) / "topology.png"), full_page=True)
+        check_changes(page, shots)
         page.locator("#topologyState").select_option("conflict")
         expect(page.locator("#topologyDetail")).to_contain_text("LLDP 불일치")
         expect(page.locator("#topologyMatches")).to_contain_text("1 / 5")

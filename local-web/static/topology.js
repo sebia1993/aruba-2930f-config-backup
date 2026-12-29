@@ -16,6 +16,20 @@ window.topologyTools = (() => {
   let useList = false, unavailable = false, generation = 0, restoring = false;
   let listRendered = false, unobserved = false;
 
+  const review = topologyReview({
+    redraw, filter:filterResults, endpointName, nodeName,
+    inspect(edge,issue) {
+      if (issue || !visible.edges.includes(edge)) {
+        resetFilters();
+        filterResults();
+      }
+      if (issue) showIssue(issue);
+      else showEdge(edge.id);
+      $('topologyInspector').focus();
+    }
+  });
+  window.topologyExport.bind(() => ({graph,visible}));
+
   function countTargets() {
     const n = targets.value.split(/\r?\n/).filter(s => s.trim()).length;
     $('topologyCount').textContent = '입력 ' + n + '대';
@@ -37,6 +51,8 @@ window.topologyTools = (() => {
     if (graph && fields.hidden) { targets.value = ''; countTargets(); }
     scene?.destroy();
     scene = visible = graph = null;
+    review.clear();
+    window.topologyExport.sync();
     selectedNode = selectedEdge = null;
     index.clear(); filterExpanded.clear(); resetFilters();
     $('topologyMatches').textContent = '';
@@ -66,6 +82,7 @@ window.topologyTools = (() => {
     return {
       '장비': nodeName(end.node),
       '관리 IP': node?.ip,
+      '입력 위치': review.location(end.node),
       '포트': end.port || '미확인',
       'LLDP 포트 ID': end.port_id === end.port ? '' : end.port_id,
       '링크': end.link || '미확인',
@@ -79,6 +96,8 @@ window.topologyTools = (() => {
       '지원 거리': optic?.distance,
       '송신 TX': optic?.tx,
       '수신 RX': optic?.rx,
+      'TX 기준': review.thresholds(optic?.limits?.tx),
+      'RX 기준': review.thresholds(optic?.limits?.rx),
       '일련번호': optic?.serial,
       '조회 안내': end.optic_error || node?.error || (node?.external ? 'LLDP 이웃 · 직접 조회 안 함' : '')
     };
@@ -134,7 +153,9 @@ window.topologyTools = (() => {
     $('topologyPosition').textContent = (position+1) + ' / ' + visible.edges.length;
     $('topologyPrev').disabled = position <= 0;
     $('topologyNext').disabled = position === visible.edges.length - 1;
-    detail.append(elem('p', edge.reason, 'topo-reason'), comparison(edge.a,edge.b));
+    detail.append(elem('p', edge.reason, 'topo-reason'));
+    review.evidence(detail,edge);
+    detail.append(comparison(edge.a,edge.b));
     if (edge.a.optic || edge.b.optic) detail.append(elem('p',
       '지원 매체와 거리는 지빅 사양입니다. 설치된 케이블의 실제 등급과 길이는 미확인입니다.', 'hint'));
     selectionChanged();
@@ -170,6 +191,7 @@ window.topologyTools = (() => {
   }
 
   function resetFilters() {
+    review.resetScope();
     for (const field of filters) field.value = '';
     $('topologyMore').textContent = '필터';
   }
@@ -177,7 +199,7 @@ window.topologyTools = (() => {
   function filterResults() {
     if (!graph) return;
     const [query,kind,medium,status] = filters.map(field => field.value.trim().toLowerCase());
-    const requested = !!(query || kind || medium || status);
+    const requested = !!(query || kind || medium || status || review.scope());
     const selected = [kind,medium,status].filter(Boolean).length;
     $('topologyMore').textContent = selected ? '필터 ' + selected : '필터';
     const active = graph.edges.length > 0 && requested;
@@ -185,7 +207,7 @@ window.topologyTools = (() => {
     filterExpanded.clear();
     if (active) {
       const words = query.split(/\s+/);
-      const matches = graph.edges.filter(edge =>
+      const matches = (review.scope() || graph.edges).filter(edge =>
         (!kind || nodes.get(edge.b.node)?.kind === kind) &&
         (!status || edge.state === status) && matchMedium(edge,medium) &&
         words.every(word => index.get(edge.id).includes(word)));
@@ -213,10 +235,11 @@ window.topologyTools = (() => {
     else {
       selectedEdge = selectedNode = null;
       heading('장비 연결 현황', unobserved ? '연결 수 미확인' : '확인된 연결 없음', 'one');
-      detail.append(elem('p', unobserved ? '조회에 성공한 장비가 없습니다. 조회 실패 사유를 확인하세요.' :
+      detail.append(elem('p', unobserved ? 'LLDP를 확인한 포트가 없습니다. 아래 확인 필요 항목에서 조회 실패 사유를 확인하세요.' :
         '스위치를 선택하면 장비별 조회 결과를 볼 수 있습니다.', 'hint'));
     }
     view(useList);
+    window.topologyExport.sync();
   }
 
   function showNode(id, toggle=false) {
@@ -234,6 +257,7 @@ window.topologyTools = (() => {
     detail.append(elem('p', [node.name !== node.ip && node.ip, node.model,
       node.chassis_id && 'Chassis ID ' + node.chassis_id, node.external && 'LLDP 이웃 · 직접 조회 안 함'
     ].filter(Boolean).join(' · '), 'hint'));
+    if (review.location(id)) detail.append(elem('p','입력 위치 · ' + review.location(id),'hint'));
     if (node.error) detail.append(elem('p', node.error, 'conflict'));
     if (node.detail_retries) {
       const {optic, lldp} = node.detail_retries;
@@ -277,7 +301,7 @@ window.topologyTools = (() => {
     }
     table.replaceChildren(group);
     if (!visible.edges.length) {
-      table.append(elem('p', unobserved ? '장비 조회 실패로 연결 수를 알 수 없습니다.' :
+      table.append(elem('p', unobserved ? 'LLDP 조회 실패로 연결 수를 알 수 없습니다.' :
         '확인된 연결이 없습니다. 장비별 조회 결과를 확인하세요.', 'empty'));
     } else {
       const grid = elem('table'), head = grid.createTHead().insertRow(), body = grid.createTBody();
@@ -290,7 +314,9 @@ window.topologyTools = (() => {
           const cell = row.insertCell();
           cell.append(elem('b', endpointName(end)), elem('small', linkInfo(end)));
         }
-        row.insertCell().textContent = e.label;
+        const label = row.insertCell();
+        label.textContent = e.label;
+        if (e.findings?.length) label.append(elem('small','점검 단서 ' + e.findings.length,'one'));
         const pick = button(labels[e.state], () => showEdge(e.id), e.state);
         pick.setAttribute('aria-label', endpointName(e.a) + ' / ' + endpointName(e.b) + ' · ' + labels[e.state]);
         row.insertCell().append(pick);
@@ -302,6 +328,7 @@ window.topologyTools = (() => {
   function showIssue(item) {
     selectedEdge = null; selectedNode = item.node;
     heading('포트 상세', '상대 미확인', 'one');
+    review.evidence(detail,item);
     if (item.endpoint) detail.append(comparison(item.endpoint));
     detail.append(elem('p', item.reason));
     for (const n of item.neighbors || []) detail.append(elem('p',
@@ -360,10 +387,10 @@ window.topologyTools = (() => {
         loading = true;
         const {createScene} = await import('/static/topology-scene.js');
         if (!visible?.nodes.length || page.hidden || useList) return;
-        scene = createScene($('topologyScene'), {onNode:id => showNode(id,true), onEdge:showEdge, onError:fallback});
+        scene = createScene($('topologyScene'), {onNode:id => showNode(id,true), onEdge:showEdge, onError:fallback, onMove:review.move});
       }
       scene.update(visible, {expanded:[...openParents()], selectedNode, selectedEdge,
-        theme:document.documentElement.dataset.theme});
+        theme:document.documentElement.dataset.theme, ...review.layout()});
     } catch { fallback(); }
     finally { loading = false; }
   }
@@ -403,11 +430,17 @@ window.topologyTools = (() => {
     const summary = $('topologySummary');
     const direct = switches.filter(n => !n.external);
     const failed = direct.filter(n => n.error).length;
-    unobserved = !links.length && failed === direct.length;
+    const total = direct.reduce((sum,n) => sum + (n.error ? 0 : n.lldp_total), 0);
+    const read = direct.reduce((sum,n) => sum + (n.error ? 0 : n.lldp_read), 0);
+    unobserved = !graph.edges.length && !read;
     const targetsLabel = elem('b', '조회 대상 ' + direct.length + '대');
     const discovered = switches.length - direct.length;
     summary.replaceChildren(targetsLabel);
     if (failed) summary.append(elem('span','실패 ' + failed + '대','conflict'));
+    if (total > read) {
+      summary.append(elem('span','LLDP 조회 성공 ' + read + ' / ' + total + '포트 · 미확인 ' +
+        (total - read) + '포트', read ? 'one' : 'conflict'));
+    }
     if (discovered) summary.append(elem('span','외부 스위치 ' + discovered + '대'));
     summary.append(elem('span',unobserved ? '스위치 간 LLDP 미확인' : '스위치 간 LLDP','topo-scope'));
     if (!unobserved) {
@@ -417,6 +450,7 @@ window.topologyTools = (() => {
     }
     $('topologyResults').hidden = false;
     issues();
+    review.display(graph,nodes,edges);
     filterResults();
   }
   function finish(result, cancelled) {
@@ -427,8 +461,10 @@ window.topologyTools = (() => {
     display(result);
     const failures = result.nodes.filter(n => n.error).length;
     const count = result.nodes.filter(n => !n.external).length;
-    notify('구성도 조회 완료 · 대상 ' + count + '대' + (failures ? ' · 조회 실패 ' + failures + '대' : ''),
-      failures === count);
+    const incomplete = result.nodes.some(n => !n.external && n.lldp_read < n.lldp_total);
+    const note = unobserved ? ' · LLDP 미확인' : incomplete ? ' · 일부 포트 LLDP 미확인' : '';
+    notify('구성도 조회 완료 · 대상 ' + count + '대' + (failures ? ' · 조회 실패 ' + failures + '대' : '') + note,
+      unobserved);
   }
   function reconcile(jobId) {
     if (jobId === undefined || jobId === (graph?.jobId || null)) return;

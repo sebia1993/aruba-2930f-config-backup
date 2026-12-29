@@ -431,6 +431,52 @@ class TopologyCollectionTests(unittest.TestCase):
         self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 0})
         self.assertIn("지빅 목록 조회 실패", device["warnings"])
 
+    def test_ruler_or_port_only_inventory_does_not_skip_bulk_details(self):
+        self.bulk()
+        header = TABLE.rstrip().rsplit("\n", 1)[0]
+        for tail in ("", "\n 1/A1", "\n 1/A1   ---", "\n 99   J9150D"):
+            with self.subTest(tail=tail):
+                self.written.clear()
+                self.answers[SUMMARY] = header + tail
+                device = self.read()
+                self.assertEqual(self.written.count(BULK_OPTIC), 1)
+                self.assertEqual(device["ports"][1]["optic"]["rx"], "-4.93 dBm")
+                self.assertEqual(device["detail_retries"], {"optic": 0, "lldp": 0})
+                self.assertIn("지빅 목록 조회 실패", device["warnings"])
+
+    def test_incomplete_inventory_row_only_retries_its_validated_physical_port(self):
+        self.bulk()
+        self.answers[SUMMARY] += " 2/48\n 99\n"
+        command = SUMMARY + " 2/48 detail"
+        self.answers[command] = DETAIL.replace("1/A1", "2/48").replace("TEST-OPTIC", "TEST-2")
+        device = self.read()
+        self.assertEqual(device["ports"][1]["optic"]["serial"], "TEST-OPTIC")
+        self.assertEqual(device["ports"][2]["optic"]["serial"], "TEST-2")
+        self.assertIn("지빅 목록 조회 실패", device["warnings"])
+        self.assertEqual(device["detail_retries"], {"optic": 1, "lldp": 0})
+        self.assertEqual(self.written.count(command), 1)
+        self.assertNotIn(OPTIC, self.written)
+
+    def test_active_module_interface_missing_from_both_tables_gets_verified(self):
+        self.bulk()
+        self.answers[SUMMARY] = TABLE.replace("1/A1", "2/48").replace("TEST-OPTIC", "TEST-2")
+        self.answers[BULK_OPTIC] = DETAIL.replace("1/A1", "2/48").replace("TEST-OPTIC", "TEST-2")
+        device = self.read()
+        self.assertEqual(device["ports"][1]["optic"]["serial"], "TEST-OPTIC")
+        self.assertEqual(device["ports"][2]["optic"]["serial"], "TEST-2")
+        self.assertIn("지빅 목록 조회 실패", device["warnings"])
+        self.assertEqual(device["detail_retries"], {"optic": 1, "lldp": 0})
+        self.assertEqual(self.written.count(OPTIC), 1)
+        self.assertNotIn(SUMMARY + " 2/48 detail", self.written)
+
+    def test_unreadable_inventory_and_bulk_failure_only_retry_module_interfaces(self):
+        self.answers[SUMMARY] = TABLE.rstrip().rsplit("\n", 1)[0]
+        device = self.read()
+        self.assertEqual(self.written.count(BULK_OPTIC), 1)
+        self.assertEqual(self.written.count(OPTIC), 1)
+        self.assertEqual(device["ports"][1]["optic"]["model"], "J9150D")
+        self.assertEqual(device["detail_retries"]["optic"], 1)
+
     def test_known_physical_port_only_in_detail_is_individually_confirmed(self):
         self.bulk()
         extra = DETAIL.replace("1/A1", "2/48").replace("TEST-OPTIC", "NEW-MODULE")

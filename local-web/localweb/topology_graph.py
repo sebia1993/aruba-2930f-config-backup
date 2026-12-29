@@ -7,6 +7,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from ipaddress import ip_address
 
+from .topology_optics import findings
+
 # AOS-S displays MAC addresses in several layouts. Never strip arbitrary
 # punctuation from opaque LLDP IDs or turn a port description into an ID.
 _MAC = re.compile(
@@ -131,6 +133,7 @@ class _Claim:
     target: Port
     matched: bool  # Remote port identified in this collection.
     note: str = ""
+    external_port_key: str = ""
 
 
 class _Inventory:
@@ -155,6 +158,9 @@ class _Inventory:
                 "detail_retries": device.get("detail_retries"),
                 "observed_at": device.get("observed_at", ""),
                 "external": False,
+                "lldp_observed": [],
+                "lldp_total": len(device.get("ports", ())),
+                "lldp_read": 0,
             }
             if device.get("error"):
                 continue
@@ -224,7 +230,7 @@ class _Inventory:
             reason = node["error"] or note or "상대 포트 ID를 물리 포트와 대조할 수 없습니다."
             if node["error"] and neighbor.get("system_name"):
                 reason = f"LLDP 이웃 {neighbor['system_name']} · {reason}"
-            return _Claim((peer, reported), False, reason), ""
+            return _Claim((peer, reported), False, reason, key if node["external"] else ""), ""
         target = peer, next(iter(names))
         if source == target:
             return None, "LLDP가 동일한 장비의 같은 포트를 가리킵니다."
@@ -232,10 +238,12 @@ class _Inventory:
 
 
 def _issue(source, port, reason):
+    endpoint = _endpoint(source, port)
     return {
         "node": source[0],
         "interface": source[1],
-        "endpoint": _endpoint(source, port),
+        "endpoint": endpoint,
+        "findings": findings(endpoint),
         "reason": reason,
         "neighbors": [
             {
@@ -269,7 +277,9 @@ def _edges(index, claims):
     # links, and opposing observations can describe different cables.
     inbound = defaultdict(list)
     for source, claim in claims.items():
-        if claim.matched or index.nodes[claim.target[0]]["external"]:
+        if claim.external_port_key:
+            inbound[claim.target[0], claim.external_port_key].append(source)
+        elif claim.matched:
             inbound[claim.target].append(source)
 
     disputes = {}
@@ -320,6 +330,10 @@ def _edges(index, claims):
             omitted.add(target)
         a = _endpoint(source, index.ports[source])
         b = _endpoint(target, peer_port)
+        if claim.external_port_key:
+            # Preserve the original advertised text for display, and its subtype
+            # for comparison. Locally assigned IDs can look like MAC addresses.
+            b["port_key"] = claim.external_port_key
         if source in disputes or (paired and target in disputes):
             state, reason = "conflict", disputes.get(source) or disputes[target]
         elif paired and not (claim.note or reverse.note):
@@ -334,6 +348,7 @@ def _edges(index, claims):
                 "a": a,
                 "b": b,
                 "label": _label(a, b),
+                "findings": findings(a, b, state, reason),
                 "state": state,
                 "reason": reason,
             }
@@ -347,11 +362,24 @@ def build_graph(devices):
     claims = {}
     issues = []
     for source, port in index.ports.items():
+        # Reading an ambiguous list still counts as a successful query. It
+        # does not necessarily identify a peer suitable for change detection.
+        if not port.get("lldp_error") and port.get("lldp_status") in {"ok", "empty", "multiple"}:
+            index.nodes[source[0]]["lldp_read"] += 1
+        claim = None
         reason = _missing(port)
         if not reason:
             claim, reason = index.resolve(source, port["neighbors"][0])
             if claim:
                 claims[source] = claim
+        # Omitted/down ports are not necessarily observable. Record explicit
+        # empty responses and single resolved peers for the next comparison.
+        no_peer = port.get("lldp_status") == "empty" and port.get("neighbors") == []
+        resolved = claim and (
+            (claim.matched and not claim.note) or index.nodes[claim.target[0]]["external"]
+        )
+        if not port.get("lldp_error") and (no_peer or resolved):
+            index.nodes[source[0]]["lldp_observed"].append(source[1])
         if reason and not (
             port.get("lldp_status") == "empty"
             and port.get("link") != "Up"
