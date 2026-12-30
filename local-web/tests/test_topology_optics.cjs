@@ -51,3 +51,21 @@ test('RX history requires current sample and three distinct falling values to es
   assert.equal(series([0,-1,-1.2]).falling,true);
   assert.equal(series([-2,-1,0]).delta,1);
 });
+
+const {topologyPowerDirections}=require('../static/topology-optics.js');
+test('TX priority follows its opposite receiver and a selected current warning keeps its direction',()=>{
+  const tx={side:'a',code:'tx',level:'alarm'};
+  const rx={side:'a',code:'rx',level:'warning'};
+  const history={side:'b',code:'tx',level:'alarm',recent:true};
+  for (const items of [[tx,rx,history],[rx,history,tx]]) {
+    assert.equal(topologyPowerDirections(items).target,'b');
+    assert.equal(topologyPowerDirections(items,tx).target,'b');
+    assert.equal(topologyPowerDirections(items,rx).target,'a');
+    assert.equal(topologyPowerDirections(items,history).target,'b');
+    assert.equal(topologyPowerDirections(items).tx.b,'alarm');
+  }
+  assert.equal(topologyPowerDirections([{...tx,side:'b'}]).target,'a');
+  assert.equal(topologyPowerDirections([tx],{code:'falling',side:'a'}).target,'a');
+  assert.equal(topologyPowerDirections([tx,{...rx,level:'alarm'}]).target,'both');
+  assert.equal(topologyPowerDirections([history,{side:'a',code:'hpe',level:'warning'}]).target,'');
+});

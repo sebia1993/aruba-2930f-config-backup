@@ -16,15 +16,16 @@ window.topologyTools = (() => {
   let useList = false, unavailable = false, generation = 0, restoring = false;
   let listRendered = false, unobserved = false;
 
+  const duplicateNames = new Set();
   const review = topologyReview({
     redraw, filter:filterResults, endpointName, nodeName,
-    inspect(edge,issue) {
+    inspect(edge,issue,finding) {
       if (issue || !visible.edges.includes(edge)) {
         resetFilters();
         filterResults();
       }
       if (issue) showIssue(issue);
-      else showEdge(edge.id);
+      else showEdge(edge.id,finding);
       $('topologyInspector').focus();
     }
   });
@@ -57,6 +58,7 @@ window.topologyTools = (() => {
     index.clear(); filterExpanded.clear(); resetFilters();
     $('topologyMatches').textContent = '';
     $('topologyPosition').textContent = '';
+    duplicateNames.clear();
     nodes.clear(); edges.clear(); incident.clear(); expanded.clear();
     table.replaceChildren(); detail.replaceChildren();
     $('topologyIssues').ontoggle = null;
@@ -66,9 +68,14 @@ window.topologyTools = (() => {
     time.textContent = intro;
     edit(true);
   }
-  function nodeName(id) {
+  function nodeName(id,includeAddress=false) {
     const node = nodes.get(id);
-    return node?.name || node?.ip || '장비 미확인';
+    const name = node?.name || node?.ip || '장비 미확인';
+    if (!duplicateNames.has(name)) {
+      return includeAddress===true && node?.ip && node.ip!==name ? name+' · '+node.ip : name;
+    }
+    const identity = node.ip && node.ip!==name ? node.ip : node.chassis_id || id;
+    return name+' ('+identity+')';
   }
   function endpointName(end) {
     return nodeName(end.node) + ' · ' + (end.port || '포트 미확인');
@@ -145,7 +152,7 @@ window.topologyTools = (() => {
     $('topologyBrowse').hidden = !selectedEdge;
   }
 
-  function showEdge(id) {
+  function showEdge(id,finding) {
     const edge = edges.get(id);
     if (!edge) return;
     selectedEdge = id; selectedNode = null;
@@ -157,7 +164,7 @@ window.topologyTools = (() => {
     $('topologyNext').disabled = position === visible.edges.length - 1;
     detail.append(elem('p', edge.reason, 'topo-reason'));
     review.evidence(detail,edge);
-    topologyOpticDetail(detail,edge,endpointName);
+    topologyOpticDetail(detail,edge,endpointName,finding);
     detail.append(comparison(edge.a,edge.b));
     if (edge.a.optic || edge.b.optic) detail.append(elem('p',
       '지원 매체와 거리는 지빅 사양입니다. 설치된 케이블의 실제 등급과 길이는 미확인입니다.', 'hint'));
@@ -324,6 +331,7 @@ window.topologyTools = (() => {
           if (current) label.append(elem('small','점검 단서 ' + current,'one'));
           if (current<e.findings.length) label.append(elem('small','최근 이력 ' + (e.findings.length-current)));
         }
+        if (review.isFalling(e.id)) label.append(elem('small','↘ 수신 저하','topo-falling'));
         const pick = button(labels[e.state], () => showEdge(e.id), e.state);
         pick.setAttribute('aria-label', endpointName(e.a) + ' / ' + endpointName(e.b) + ' · ' + labels[e.state]);
         row.insertCell().append(pick);
@@ -395,7 +403,10 @@ window.topologyTools = (() => {
         loading = true;
         const {createScene} = await import('/static/topology-scene.js');
         if (!visible?.nodes.length || page.hidden || useList) return;
-        scene = createScene($('topologyScene'), {onNode:id => showNode(id,true), onEdge:showEdge, onError:fallback, onMove:review.move});
+        scene = createScene($('topologyScene'), {
+          onNode:id => showNode(id,true), onEdge:showEdge, onError:fallback, onMove:review.move,
+          nodeName, isFalling:review.isFalling
+        });
       }
       scene.update(visible, {expanded:[...openParents()], selectedNode, selectedEdge,
         theme:document.documentElement.dataset.theme, ...review.layout()});
@@ -417,6 +428,13 @@ window.topologyTools = (() => {
     generation++;
     graph = result; listRendered = false;
     nodes = new Map(graph.nodes.map(n => [n.id,n]));
+    duplicateNames.clear();
+    const seen = new Set();
+    for (const node of graph.nodes) {
+      const name = node.name || node.ip || '장비 미확인';
+      if (seen.has(name)) duplicateNames.add(name);
+      seen.add(name);
+    }
     edges = new Map(graph.edges.map(e => [e.id,e]));
     incident = new Map(graph.nodes.map(n => [n.id,[]]));
     index.clear();

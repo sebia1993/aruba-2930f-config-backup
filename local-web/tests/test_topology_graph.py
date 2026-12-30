@@ -214,6 +214,39 @@ class TopologyGraphTests(unittest.TestCase):
         self.assertFalse(graph["edges"])
         self.assertTrue(graph["issues"])
 
+    def test_unresolved_identity_conflicts_are_actionable_without_guessing_links(self):
+        for peer, other in (
+            (neighbor(3, "25", management_addresses=["192.0.2.2"]), [switch(2)]),
+            (neighbor(2, "25"), [switch(2), switch(3, chassis_id=switch(2)["chassis_id"])]),
+            (neighbor(2, "25"), [switch(2, iface("1", port_id="25"), iface("2", port_id="25"))]),
+            (neighbor(1, "49"), []),
+            (
+                neighbor(2, "25", management_addresses=["192.0.2.2", "192.0.2.3"]),
+                [switch(2), switch(3)],
+            ),
+        ):
+            with self.subTest(peer=peer, other=other):
+                graph = build_graph([switch(1, iface("49", peer)), *other])
+                self.assertEqual(graph["edges"], [])
+                issue = graph["issues"][0]
+                (finding,) = issue["findings"]
+                self.assertEqual(finding["code"], "lldp")
+                self.assertEqual(finding["message"], issue["reason"])
+                self.assertEqual(issue["endpoint"]["port"], "49")
+                json.dumps(graph)
+
+    def test_incomplete_lldp_is_not_an_identity_conflict(self):
+        device = switch(
+            1,
+            iface("1"),
+            iface("2", neighbor(2, "")),
+            iface("3", neighbor(2, "1", chassis_id="")),
+            iface("4", lldp_status="error", lldp_error="LLDP 조회 실패"),
+        )
+        graph = build_graph([device])
+        self.assertEqual(len(graph["issues"]), 4)
+        self.assertFalse(any(i["findings"] for i in graph["issues"]))
+
     def test_unknown_management_address_does_not_steal_a_known_switch(self):
         a = switch(1, iface("49", neighbor(3, "25", management_addresses=["192.0.2.2"])))
         b = switch(2, iface("25", optic={"type": "10G-LR"}))
@@ -300,6 +333,11 @@ class TopologyGraphTests(unittest.TestCase):
         (edge,) = graph["edges"]
         self.assertEqual(edge["state"], "one")
         self.assertIn("관리 주소", edge["reason"])
+
+    def test_local_chassis_that_looks_like_a_mac_retains_its_subtype(self):
+        device = switch(1, chassis_id="020000000001", chassis_type="local")
+        (node,) = build_graph([device])["nodes"]
+        self.assertEqual(node["chassis_type"], "local")
 
     def test_duplicate_names_are_disambiguated_by_id_and_click_target(self):
         graph = build_graph(

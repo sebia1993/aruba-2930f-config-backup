@@ -58,14 +58,32 @@ function topologyRxTrend(end) {
     falling:samples.length>=3 && last<previous && previous<samples.at(-3)[1]};
 }
 
-if (typeof module!=='undefined') module.exports={topologyDbm,topologyRxAssessment,topologyRxTrend};
+// Direction keys identify the receiver. A TX event on A belongs to B's RX row.
+function topologyPowerDirections(findings,selected) {
+  const tx={}, severity={a:0,b:0};
+  let chosen=selected?.code==='falling'?selected.side:'';
+  for (const f of findings) {
+    if (f.recent || !['a','b'].includes(f.side) || !['tx','rx'].includes(f.code)) continue;
+    const receiver=f.code==='rx'?f.side:(f.side==='a'?'b':'a');
+    if (f.code==='tx') tx[receiver]=f.level;
+    severity[receiver]=Math.max(severity[receiver],f.level==='alarm'?2:1);
+    if (f===selected) chosen=receiver;
+  }
+  const highest=severity.a===severity.b ? (severity.a?'both':'') : severity.a>severity.b?'a':'b';
+  return {tx,target:chosen || highest,chosen};
+}
 
-function topologyOpticDetail(container,item,endpointName) {
+if (typeof module!=='undefined') {
+  module.exports={topologyDbm,topologyRxAssessment,topologyRxTrend,topologyPowerDirections};
+}
+
+function topologyOpticDetail(container,item,endpointName,selected) {
   const ends=item.endpoint?[item.endpoint]:[item.a,item.b];
   if (!ends.some(end=>end?.optic || end?.medium==='fiber')) return;
   const root=elem('section',undefined,'topo-optics');
   root.setAttribute('aria-label','지빅 및 광세기 점검');
   const findings=(item.findings || []).filter(f=>!f.recent);
+  const directions=topologyPowerDirections(findings,selected);
   const paired=item.state==='both' && ends.length===2 &&
     ends.every(end=>end.medium==='fiber' && end.link==='Up');
   const specIssue=findings.find(f=>f.code==='hpe');
@@ -81,10 +99,15 @@ function topologyOpticDetail(container,item,endpointName) {
     const sender=ends[1-i], receiver=ends[i];
     const row=elem('div',undefined,'topo-optic-flow');
     row.dataset.rx=i?'b':'a';
-    row.dataset.level=status.level;
+    const txLevel=directions.tx[row.dataset.rx];
+    row.dataset.level=txLevel==='alarm' || status.level==='alarm'?'alarm':txLevel || status.level;
+    row.dataset.rxLevel=status.level;
+    if (txLevel) row.dataset.txLevel=txLevel;
+    if (directions.chosen===row.dataset.rx) row.dataset.selected='true';
     row.setAttribute('role','group');
     row.setAttribute('aria-label',endpointName(sender)+' 송신 → '+endpointName(receiver)+' 수신');
-    const tx=reading('송신 TX',sender.optic?.tx), rx=reading('수신 RX',receiver.optic?.rx);
+    const txLabel=txLevel?'송신 TX · '+(txLevel==='alarm'?'경보':'주의'):'송신 TX';
+    const tx=reading(txLabel,sender.optic?.tx), rx=reading('수신 RX',receiver.optic?.rx);
     const arrow=elem('span',i?'A → B':'A ← B','topo-optic-arrow');
     const note=elem('span',status.level==='hold'?status.text:'RX · '+status.text,'topo-optic-limit');
     row.append(i?tx:rx,arrow,i?rx:tx,note);
@@ -128,14 +151,15 @@ function topologyOpticDetail(container,item,endpointName) {
     const summary=elem('summary',endpointName(end)+' · RX 직전 대비 '+change);
     if (falling) summary.append(elem('strong','2회 연속 하락'));
     const history=elem('ol');
-    for (const [at,power] of samples) {
+    for (const [index,[at,power]] of samples.entries()) {
       const row=elem('li');
       const time=elem('time',new Date(at).toLocaleString('ko-KR'));
       time.dateTime=at;
+      if (end.rx_history_fallback?.[index]) time.append(' (전체 조회 완료)');
       row.append(time,elem('b',power+' dBm'));
       history.append(row);
     }
-    detail.append(summary,elem('div','같은 세션 · 최근 수동 조회 '+samples.length+'회','hint'),
+    detail.append(summary,elem('div','최근 수동 조회 '+samples.length+'회 · 수신 장비 조회 완료 시각 기준','hint'),
       trace(samples),history);
     root.append(detail);
   }
@@ -164,13 +188,13 @@ function topologyOpticDetail(container,item,endpointName) {
 
   if (paired) {
     const a=topologyRxAssessment(item.a.optic), b=topologyRxAssessment(item.b.optic);
-    const high=(b.severity || 0)>(a.severity || 0)?1:0;
-    const focus=high?b:a;
     let action='';
-    if (focus.severity && a.severity===b.severity) {
-      action='양쪽 포트에서 수신 기준을 벗어났습니다. 두 방향을 모두 확인하세요.';
-    } else if (focus.severity) {
-      action=endpointName(ends[1-high])+' 송신 → '+endpointName(ends[high])+' 수신 방향을 먼저 확인하세요.';
+    if (directions.target==='both') {
+      action='두 방향에서 광세기 기준을 벗어났습니다. 양쪽을 모두 확인하세요.';
+    } else if (directions.target) {
+      const rx=directions.target==='a'?0:1;
+      const route=endpointName(ends[1-rx])+' 송신 → '+endpointName(ends[rx])+' 수신';
+      action=directions.chosen?'선택한 단서 · '+route:route+' 방향을 먼저 확인하세요.';
     } else if (specIssue) {
       action='장비가 표시한 지빅 정보와 HPE 사양을 대조하세요.';
     } else if (ends.some(end=>!end.optic?.rx)) {

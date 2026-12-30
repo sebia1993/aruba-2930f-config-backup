@@ -7,6 +7,7 @@ from localweb.topology_collect import _optic
 from localweb.topology_rx import attach_rx_history
 from playwright.sync_api import expect
 from test_topology_changes import snapshot
+from test_topology_graph import iface, neighbor, switch
 from test_topology_hpe import sample
 
 
@@ -34,6 +35,8 @@ def diagnostic_sample():
         receiver["rx"] = rx + " dBm"
         current = snapshot(deepcopy(left), deepcopy(right))
         current["observedAt"] = f"2026-12-30T{at}:00Z"
+        for node in current["nodes"]:
+            node["observed_at"] = current["observedAt"]
         attach_rx_history(graph, current)
         graph = current
     return graph
@@ -127,4 +130,101 @@ def check_diagnostics(page, shots):
             graph["edges"][0]["b"]["link"] = "Down"
         display(graph)
         expect(detail.locator(".topo-optic-flow")).to_have_count(0)
+    check_stability(page, display, shots)
     display(original)
+
+
+def check_stability(page, display, shots):
+    """Build real findings on top of synthetic readings, including a conflicting LLDP identity."""
+    detail = page.locator("#topologyDetail")
+    panel = page.locator("#topologyFindings")
+    checks = panel.locator("[data-check]")
+    action = detail.locator(".topo-optic-action")
+
+    def port(n, *peers, tx=-3, rx=-7, **extra):
+        optic = _optic(
+            {
+                "type": "10GbE-SR",
+                "model": "J9150D",
+                "serial": f"LAB-{n}",
+                "tx": f"{tx} dBm",
+                "rx": f"{rx} dBm",
+                "diagnostics": {
+                    "limits": {"tx": {"low_alarm": -6}, "rx": {"low_warning": -9, "low_alarm": -12}}
+                },
+            }
+        )
+        return iface("49", *peers, optic=optic, medium="fiber", **extra)
+
+    left = switch(1, port(1, neighbor(2, "49"), tx=-8, rx=-10), hostname="ACCESS")
+    right = switch(2, port(2, neighbor(1, "49"), rx=-8.6), hostname="ACCESS")
+    display(snapshot(left, right))
+    tool(page, "Findings").click()
+    expect(action).to_contain_text("192.0.2.1) · 49 송신 → ACCESS (192.0.2.2) · 49 수신")
+    flow = detail.locator(".topo-optic-flow")
+    assert flow.first.get_attribute("aria-label") != flow.last.get_attribute("aria-label")
+    expect(checks.first).to_contain_text("TX -8 dBm")
+    checks.first.press("Enter")
+    expect(flow.last).to_have_attribute("data-selected", "true")
+    assert (
+        page.locator('#topologyStart option[value="192.0.2.1"]').inner_text().count("192.0.2.1")
+        == 1
+    )
+    expect(flow.last).to_have_attribute("data-tx-level", "alarm")
+    expect(action).to_contain_text("192.0.2.1) · 49 송신")
+    shot(page, shots, "tx-priority")
+    checks.last.click()
+    expect(flow.first).to_have_attribute("data-selected", "true")
+    expect(action).to_contain_text("192.0.2.2) · 49 송신")
+
+    previous = None
+    for hour in range(3):
+        a = switch(1, port(1, neighbor(2, "49"), rx=-4 - hour), hostname="ACCESS")
+        a["observed_at"] = f"2026-12-30T0{hour}:00:00Z"
+        current = snapshot(a, right)
+        current["observedAt"] = f"2026-12-30T0{hour}:12:00Z"
+        attach_rx_history(previous, current)
+        previous = current
+    # Even if the other direction has a TX alarm, selecting a falling RX stays on its receiver.
+    mixed = deepcopy(current)
+    mixed["edges"][0]["a"]["optic"]["tx"] = "-8 dBm"
+    mixed["edges"][0]["findings"] = [dict(side="a", code="tx", level="alarm", message="TX -8 dBm")]
+    display(mixed)
+    expect(action).to_contain_text("192.0.2.1) · 49 송신")
+    checks.filter(has_text="수신 저하").click()
+    expect(action).to_contain_text("192.0.2.2) · 49 송신")
+    display(current)
+    expect(checks).to_have_count(1)
+    expect(checks.first).to_contain_text("수신 저하")
+    expect(page.locator("#topologyScene .link-tag .topo-falling")).to_have_count(1)
+    expect(page.locator("#topologyScene .topo-flagged")).to_have_count(0)
+    page.locator("#topologyList").click()
+    expect(page.locator("#topologyTable .topo-falling")).to_contain_text("수신 저하")
+    trends = detail.locator(".topo-optic-trend")
+    expect(trends.first).to_contain_text("192.0.2.1")
+    trends.first.locator("summary").click()
+    expect(trends.first.locator("time").last).to_have_attribute("datetime", a["observed_at"])
+    trends.last.locator("summary").click()
+    expect(trends.last.locator("time").last).to_contain_text("전체 조회 완료")
+    shot(page, shots, "rx-time")
+    page.locator("#topologyMap").click()
+
+    disputed = neighbor(3, "25", management_addresses=["192.0.2.2"])
+    display(snapshot(switch(1, port(1, disputed)), switch(2)))
+    kind = panel.locator("#topologyCheckType")
+    kind.select_option("conflict")
+    expect(checks).to_have_count(1)
+    checks.first.click()
+    expect(detail).to_contain_text("LLDP 섀시 ID와 관리 주소 불일치")
+    expect(page.locator("#topologyScene .topo-falling")).to_have_count(0)
+    shot(page, shots, "identity")
+    kind.select_option("")
+    error = iface("49", medium="unknown", optic_error="지빅 상세 조회 실패")
+    display(snapshot(switch(1, error)))
+    expect(checks).to_have_count(1)
+    expect(checks.first).to_contain_text("지빅 상세 조회 실패")
+    expect(panel.locator("#topologyFindingHint")).to_contain_text("일부 조회 실패")
+    display(snapshot(switch(1, port(1, link="Down", rx=-20))))
+    expect(checks.first).to_contain_text("현재 경보")
+    expect(checks.last).to_contain_text("방향별 송수신 비교 보류")
+    tool(page, "Findings").click()

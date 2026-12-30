@@ -185,6 +185,7 @@
   background:var(--active); color:var(--teal); padding:6px 16px; font-size:13px; font-weight:600;
 }
 #topologyUnscope { flex:none }
+#topologyScene .link-tag .topo-falling,#topologyTable .topo-falling { color:var(--topo-warn); font-weight:650 }
 .topo-world .link-tag.topo-flagged:not([data-state=conflict]) b::before { content:'⚠ '; color:var(--topo-warn) }
 .topo-world .link-tag[data-finding-level=alarm] b::before { color:var(--topo-alert) }
 .topo-evidence { padding:7px 9px; background:var(--field); border-radius:4px; border-left:3px solid }

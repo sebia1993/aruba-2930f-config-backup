@@ -19,8 +19,15 @@
 .topo-optic-flow:is([data-level=alarm],[data-level=warning]) {
   background:color-mix(in srgb,var(--optic-tone) 10%,var(--surface));
 }
-.topo-optic-flow:is([data-level=alarm],[data-level=warning]) :is(.topo-optic-arrow,.topo-optic-limit),
-.topo-optic-flow[data-rx=a] div:first-child b,.topo-optic-flow[data-rx=b] div:last-of-type b { color:var(--optic-tone,var(--ink)) }
+.topo-optic-flow[data-selected] { box-shadow:inset 0 0 0 1px var(--optic-tone,var(--teal)) }
+.topo-optic-flow[data-rx-level=warning] { --rx-tone:var(--topo-warn) }
+.topo-optic-flow[data-rx-level=alarm] { --rx-tone:var(--topo-alert) }
+.topo-optic-flow[data-tx-level=warning] { --tx-tone:var(--topo-warn) }
+.topo-optic-flow[data-tx-level=alarm] { --tx-tone:var(--topo-alert) }
+.topo-optic-flow:is([data-level=alarm],[data-level=warning]) .topo-optic-arrow { color:var(--optic-tone) }
+.topo-optic-flow .topo-optic-limit { color:var(--rx-tone,var(--muted)) }
+.topo-optic-flow[data-rx=a] div:first-child b,.topo-optic-flow[data-rx=b] div:last-of-type b { color:var(--rx-tone,var(--ink)) }
+.topo-optic-flow[data-rx=b] div:first-child b,.topo-optic-flow[data-rx=a] div:last-of-type b { color:var(--tx-tone,var(--ink)) }
 .topo-optics details { border-top:1px solid var(--stroke) }
 .topo-optics summary { padding:8px 0; color:var(--teal); font-size:12px; min-height:36px }
 .topo-optic-trend strong { display:inline-block; margin-left:7px; color:var(--topo-warn) }

@@ -131,6 +131,14 @@ def _local_device(output, ports):
     return values.get("type", ""), values.get("id", ""), by_port
 
 
+def _module_id(key, value):
+    """Use the same absence markers in both responses. Serial numbers are opaque."""
+    value = _text(value)
+    if not value.strip("-0 ") or value.casefold() in {"?", "n/a", "unknown", "none", "unsupported"}:
+        return ""
+    return value.upper() if key == "model" else value
+
+
 def _inventory(output, ports):
     """Only the intersection with the validated physical status table may trigger detail reads."""
     result = {}
@@ -161,9 +169,9 @@ def _inventory(output, ports):
             if aligned[0] == port:
                 cells = aligned
         result[port] = {
-            key: _text(value)
+            key: ident
             for key, value in zip(("type", "model", "serial"), cells[1:4], strict=False)
-            if value.strip("-") and value.lower() not in {"n/a", "unknown", "unsupported"}
+            if (ident := _module_id(key, value))
         }
         # A truncated row still identifies a validated physical port. Keep it
         # for the batch and targeted retry, without inventing module fields.
@@ -201,6 +209,9 @@ _TRANSCEIVER = re.compile(
 )
 
 
+_DISTANCE_ENTRY = re.compile(r"\d+(?:\.\d+)?\s*k?m(?:\s*\([\w. /-]+\))?", re.I)
+
+
 def _detail(output, port):
     # AOS-S can report a numeric Interface Index different from the physical port name.
     headers = _TRANSCEIVER.findall(output)
@@ -208,19 +219,34 @@ def _detail(output, port):
         raise _invalid("지빅 상세 정보의 물리 포트가 일치하지 않습니다.")
     fields = {}
     lines = output.splitlines()
+    wrapped = False
     for line in lines:
         label, separator, value = line.partition(":")
-        key = _DETAIL.get(" ".join(label.lower().replace("-", " ").split()))
+        name = " ".join(label.lower().replace("-", " ").split())
+        if name in {"recent errors", "recent alarms", "time stamp", "timestamp"}:
+            # diagnostics() still consumes the original lines for historical alarms.
+            break
+        if wrapped and not separator:
+            # Only accept more distance entries from the next line. Never include arbitrary CLI text.
+            continuation = _text(line)
+            entries = continuation.removesuffix(",").split(",")
+            if all(_DISTANCE_ENTRY.fullmatch(entry.strip()) for entry in entries):
+                fields["distance"] = _text(fields["distance"] + " " + continuation)
+                wrapped = fields["distance"].endswith(",")
+                continue
+        wrapped = False
+        key = _DETAIL.get(name)
         if key and separator:
             if key in fields:
                 raise _invalid("지빅 상세 항목이 중복되었습니다.")
             fields[key] = _text(value)
+            wrapped = key == "distance" and fields[key].endswith(",")
+    # A missing identifier cannot replace an observed inventory value or prove a module exists.
+    for key in ("type", "model", "serial"):
+        if ident := _module_id(key, fields.pop(key, "")):
+            fields[key] = ident
     if not fields.get("type") and not fields.get("model"):
         raise _invalid("지빅 상세 정보를 확인하지 못했습니다.")
-    # An empty detail field is not a replacement for a verified inventory value.
-    for key in ("type", "model", "serial"):
-        if not fields.get(key):
-            fields.pop(key, None)
     fields["diagnostics"] = diagnostics(lines, fields)
     return fields
 
@@ -240,8 +266,12 @@ def _kind(value):
 
 def _media(distance, kind):
     # Report supported media only. Do not infer measured length, grade or installed fiber.
-    multi = re.search(r"\b(?:MMF?|multi[- ]?mode|(?:50|62\.5)\s*[uµμ]m|OM[1-5])\b", distance, re.I)
-    single = re.search(r"\b(?:SMF?|single[- ]?mode|9\s*[uµμ]m|OS[12])\b", distance, re.I)
+    multi = re.search(
+        r"\b(?:MMF?|multi[- ]?mode|(?:50|62\.5)(?:\s*/\s*125)?\s*[uµμ]m|OM[1-5])\b", distance, re.I
+    )
+    single = re.search(
+        r"\b(?:SMF?|single[- ]?mode|9(?:\s*/\s*125)?\s*[uµμ]m|OS[12])\b", distance, re.I
+    )
     source = "device" if multi or single else "type"
     if source == "type":
         multi = kind in {"10G-SR", "1G-SX"}
@@ -515,6 +545,16 @@ def collect_switch(operations, target, credentials, cancel, *, on_progress=None)
         if inventory is None or inventory:
             progress("지빅 상세 일괄 조회 중")
             optics, pending_optics = _bulk_optics(bulk("detail"), ports, inventory)
+        else:
+            # An explicit empty list is conclusive unless an active optical interface contradicts
+            # it. A generic SFP cage alone does not warrant a probe.
+            pending_optics = {
+                port: {}
+                for port, (link, _, kind) in ports.items()
+                if link == "Up" and _medium(kind, None) == "fiber"
+            }
+            if pending_optics:
+                warnings.append("지빅 목록과 활성 광포트가 일치하지 않습니다.")
         progress(f"LLDP 상세 일괄 조회 중 · {len(ports)}개 포트")
         peers = _bulk_neighbors(bulk, ports)
         for port, (link, speed, interface_type) in ports.items():

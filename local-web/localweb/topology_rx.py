@@ -43,10 +43,12 @@ def _receivers(graph):
     nodes = [node for node in graph["nodes"] if not node["external"]]
     counts = Counter(_key(node["chassis_id"]) for node in nodes)
     hosts = {}
+    device_times = {}
     for node in nodes:
         chassis = _key(node["chassis_id"])
         if chassis and counts[chassis] == 1 and not node["error"]:
             hosts[node["id"]] = chassis, set(node.get("lldp_observed", ()))
+            device_times[node["id"]] = node.get("observed_at")
 
     for edge in graph["edges"]:
         if edge["state"] != "both":
@@ -59,15 +61,23 @@ def _receivers(graph):
         for key, end in (((left, right), a), ((right, left), b)):
             reading = power_reading(end["optic"].get("rx") or "")
             if reading.endswith(" dBm"):
-                yield key, end, float(reading.removesuffix(" dBm"))
+                # Switches are read in sequence. The graph completes later than most
+                # receivers, so identify explicitly when its time is used as a fallback.
+                completed = device_times[end["node"]]
+                sample = [completed or graph["observedAt"], float(reading.removesuffix(" dBm"))]
+                yield key, end, sample, not completed
 
 
 def attach_rx_history(previous, current):
     """Extend only a continuous, observable direction, without retaining a prior graph."""
     old = {}
     if previous and set(previous["targets"].splitlines()) == set(current["targets"].splitlines()):
-        for key, end, value in _receivers(previous):
-            old[key] = end.get("rx_history") or [[previous["observedAt"], value]]
-    for key, end, value in _receivers(current):
-        samples = [*old.get(key, ()), [current["observedAt"], value]]
-        end["rx_history"] = samples[-_MAX_SAMPLES:]
+        for key, end, sample, fallback in _receivers(previous):
+            history = end.get("rx_history") or [sample]
+            old[key] = history, end.get("rx_history_fallback") or [fallback] * len(history)
+    for key, end, sample, fallback in _receivers(current):
+        samples, flags = old.get(key, ((), ()))
+        end["rx_history"] = [*samples, sample][-_MAX_SAMPLES:]
+        flags = [*flags, fallback][-_MAX_SAMPLES:]
+        if any(flags):
+            end["rx_history_fallback"] = flags
