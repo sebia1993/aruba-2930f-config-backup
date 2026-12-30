@@ -155,3 +155,7 @@ def test_installer_and_ci_safety_guards() -> None:
     assert "ProgramTreeHasLink(ProgramRoot)" in init_uninstall
     ci = (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}" in ci
+    build_ps1 = (repo / "tools/build-installer.ps1").read_text(encoding="utf-8")
+    assert "git status --porcelain --untracked-files=no" in build_ps1
+    assert "[switch]$AllowDirty" in build_ps1
+    assert "sourceTreeDirty" in build_ps1

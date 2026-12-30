@@ -536,3 +536,60 @@ def test_store_path_resolution_failure_is_safe(tmp_path, monkeypatch) -> None:
         HostKeyStore(tmp_path / "known_hosts.json")
     assert captured.value.code is ErrorCode.HOST_KEY_REJECTED
     assert "private resolution details" not in str(captured.value)
+
+
+def test_write_endpoints_retries_transient_permission_error_on_replace(
+    tmp_path, monkeypatch
+) -> None:
+    from pathlib import Path
+
+    from aruba2930f_backup import hostkeys as hostkeys_mod
+
+    store = HostKeyStore(tmp_path / "known_hosts.json")
+    real_replace = Path.replace
+    attempts = 0
+
+    def flaky_replace(self: Path, target: Path) -> Path:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError("simulated Windows AV lock")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    monkeypatch.setattr(hostkeys_mod.time, "sleep", lambda _: None)
+
+    item = _unknown("192.0.2.50")
+    store.approve([item])
+    assert attempts == 3
+    assert store.check(item.observation).state is HostKeyTrustState.TRUSTED
+
+
+def test_remove_expected_fingerprint_and_remove_reviewed_guard_changes(tmp_path) -> None:
+    store = HostKeyStore(tmp_path / "known_hosts.json")
+    first = _unknown("192.0.2.51")
+    second = _unknown("192.0.2.52")
+    store.approve([first, second])
+
+    with pytest.raises(CollectionFailure) as mismatch:
+        store.remove(first.observation.target, expected_fingerprint="SHA256:differentfingerprint")
+    assert mismatch.value.code is ErrorCode.HOST_KEY_CHANGED
+    assert store.check(first.observation).state is HostKeyTrustState.TRUSTED
+
+    with pytest.raises(CollectionFailure) as batch_mismatch:
+        store.remove_reviewed(
+            {
+                first.observation.target.endpoint: first.observation.fingerprint,
+                second.observation.target.endpoint: "SHA256:stale",
+            }
+        )
+    assert batch_mismatch.value.code is ErrorCode.HOST_KEY_CHANGED
+    assert len(store.list_approved()) == 2
+
+    store.remove_reviewed(
+        {
+            first.observation.target.endpoint: first.observation.fingerprint,
+            second.observation.target.endpoint: second.observation.fingerprint,
+        }
+    )
+    assert store.list_approved() == ()

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import zlib
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 
 
 def _directories(root: Path, name_pattern: str) -> list[Path]:
@@ -80,7 +82,17 @@ def backup_history(desktop: Path, web: Path, *, extra: Path | None = None) -> li
                                 path=str(report),
                             )
                         )
-                except BadZipFile, OSError, KeyError, ValueError, SyntaxError:
+                except (
+                    BadZipFile,
+                    EOFError,
+                    InvalidFileException,
+                    KeyError,
+                    OSError,
+                    SyntaxError,
+                    TypeError,
+                    ValueError,
+                    zlib.error,
+                ):
                     continue
         except OSError:
             continue

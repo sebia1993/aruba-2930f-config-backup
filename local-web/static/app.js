@@ -82,7 +82,7 @@ function sync() {
   for (const node of all('[data-job]')) node.disabled = ui.busy || !ui.token;
   $('queryTargets').readOnly = ui.busy;
   document.querySelector('[data-import="queryTargets"]').disabled = ui.busy;
-  monitor()?.setControlBusy?.(manualInputBlocked());
+  monitor()?.setControlBusy?.(manualInputBlocked(), ui.busy || !ui.token);
   $('stopJob').hidden = !ui.jobId;
   $('dismissStatus').hidden = ui.busy;
   $('shutdown').disabled = ui.busy || !ui.token;
@@ -245,6 +245,9 @@ async function run(action, body, receive, retryKeys=null, controlTargets=null) {
     if (manual && error.receiptPending) {
       notify(error.message,true);
       return {background:true};
+    }
+    if (action === 'backup.run') {
+      window.backupTools?.hideProgress?.();
     }
     if (action === 'control.quick-execute' || action === 'control.apply') {
       window.controlTools.finishProgress();
@@ -624,7 +627,7 @@ function renderKeys(checks) {
   target.replaceChildren();
   const unknown = checks.filter(item=>item.state === 'unknown' && item.fingerprint);
   if (unknown.length > 1) {
-    target.append(button('여러 지문 함께 검토',()=>{
+    const bulkApprove = button('여러 지문 함께 검토',()=>{
       const choices = keyChecklist(unknown);
       const accept = button('선택한 지문 승인',()=>{
         const picked = choices.checked(); dialog.close();
@@ -638,7 +641,10 @@ function renderKeys(checks) {
       accept.disabled = true;
       choices.list.onchange = ()=>{ accept.disabled = !choices.checked().length; };
       openDialog('SSH 호스트 키 일괄 검토',[elem('p','장비에서 확인한 지문과 대조한 항목을 선택하세요.'),choices.list,accept]);
-    }));
+    });
+    bulkApprove.dataset.job = '';
+    bulkApprove.disabled = ui.busy || !ui.token;
+    target.append(bulkApprove);
   }
   for (const item of checks) {
     const row = elem('div',undefined,'entry'), info = elem('div');
@@ -653,6 +659,7 @@ function renderKeys(checks) {
         if (r.approved) { item.state = 'trusted'; item.message = ''; renderKeys(checks); }
       })));
       approve.dataset.job = '';
+      approve.disabled = ui.busy || !ui.token;
       row.append(approve);
     }
     target.append(row);
@@ -674,11 +681,12 @@ function showStoredKeys(keys) {
         }
       })));
       forget.dataset.job = '';
+      forget.disabled = ui.busy || !ui.token;
       return forget;
     }]
   ],keys,'등록된 호스트 키가 없습니다.'));
   if (keys.length > 1) {
-    area.append(button('여러 저장 지문 제거',()=>{
+    const bulkForget = button('여러 저장 지문 제거',()=>{
       const choices = keyChecklist(keys);
       const apply = button('선택한 등록 지문 제거',()=>{
         const checks = choices.checked();
@@ -695,7 +703,10 @@ function showStoredKeys(keys) {
       apply.disabled = true;
       choices.list.onchange = ()=>{ apply.disabled = !choices.checked().length; };
       openDialog('저장 지문 제거',[elem('p','선택한 지문을 제거하면 해당 장비가 다음 접속에서 제시하는 지문을 새로 등록합니다.'),choices.list,apply]);
-    }));
+    });
+    bulkForget.dataset.job = '';
+    bulkForget.disabled = ui.busy || !ui.token;
+    area.append(bulkForget);
   }
 }
 $('listKeys').onclick = () => run('hostkey.list',{},r=>showStoredKeys(r.keys || []));
@@ -1273,6 +1284,7 @@ async function start() {
       } finally {
         window.portTools?.endResumedQuery();
         window.controlTools?.finishProgress?.();
+        window.backupTools?.hideProgress?.();
         setJobProgress(null);
         ui.busy = false; ui.manualForeground = false; ui.jobId = null;
         const latest = await api('/api/bootstrap'); ui.session = latest.session || {active:false};

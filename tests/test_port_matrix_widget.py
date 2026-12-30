@@ -249,3 +249,14 @@ def test_theme_buttons_apply_in_one_click_and_keep_settings(app: QApplication) -
         if value not in ("light", "dark"):
             value = "dark"
         set_theme(value)
+
+
+def test_port_status_mapper_requires_exact_up_and_down_link_values() -> None:
+    group = PoETarget(DeviceTarget("192.0.2.10", 22), ("1", "2"))
+    assert (
+        make_matrix_port(group, "1", sample(group, "1", link="Setup")).state is MatrixState.UNKNOWN
+    )
+    assert (
+        make_matrix_port(group, "2", sample(group, "2", link="Download")).state
+        is MatrixState.UNKNOWN
+    )

@@ -59,3 +59,39 @@ class TestWebCellContract(runpy.run_path(str(CONTRACT))["TestCellContract"]):
                 [("web", "0003"), ("desktop", "0002")],
             )
             self.assertNotIn("synthetic-private-note", str(rows))
+
+    def test_backup_history_skips_corrupted_workbook_zlib_and_invalid_file_errors(self) -> None:
+        import zlib
+
+        from openpyxl.utils.exceptions import InvalidFileException
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            good = root / "web" / "2026-03-06" / "120000"
+            reporting.write_result_workbook(
+                good,
+                [{"ip": "192.0.2.10", "hostname": "edge-ok", "status": "success"}],
+            )
+            bad_zlib = root / "web" / "2026-03-06" / "130000" / "result.xlsx"
+            bad_zlib.parent.mkdir(parents=True)
+            bad_zlib.write_bytes(b"placeholder")
+            bad_fmt = root / "web" / "2026-03-06" / "140000" / "result.xlsx"
+            bad_fmt.parent.mkdir(parents=True)
+            bad_fmt.write_bytes(b"placeholder")
+
+            from localweb import backup_history as history_mod
+
+            real_device_rows = history_mod._device_rows
+
+            def flaky_rows(path: Path):
+                if path == bad_zlib:
+                    raise zlib.error("corrupted deflate stream")
+                if path == bad_fmt:
+                    raise InvalidFileException("unsupported file")
+                return real_device_rows(path)
+
+            with patch.object(history_mod, "_device_rows", side_effect=flaky_rows):
+                rows = backup_history(root / "old", root / "web")
+            self.assertEqual(
+                [(row["ip"], row["hostname"]) for row in rows], [("192.0.2.10", "edge-ok")]
+            )

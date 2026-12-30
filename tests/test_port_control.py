@@ -723,3 +723,47 @@ def test_prewrite_lldp_identity_change_has_distinct_safe_failure_type(setup: Any
             expected_lldp_identity=expected,
         )
     assert not device.mutations
+
+
+def test_configuration_format_ignores_short_allocated_and_requested_power_labels() -> None:
+    output = (
+        "Status and Configuration Information for port 1\n"
+        "  Power Enable             : Yes                 PoE Port Status      : Delivering\n"
+        "  PSE Allocated Power      : 25.5 W              PSE TLV Configured   : dot3\n"
+        "  PD Requested Power       : 25.5 W              PSE TLV Sent Type    : dot3\n"
+        "  PSE Reserved Power       : 25.5 W              PD Power Draw        : 12.4 W\n"
+    )
+    state = parse_poe_status(output, "1")
+    assert state.enabled is True
+    assert state.status == "Delivering"
+    assert state.watts == 12.4
+
+
+@pytest.mark.parametrize(
+    "output,expected",
+    [
+        (
+            "Status and Configuration Information for port 1\n"
+            "Power Enable : Yes\nPoE Port Status : Delivering\nPD Power Draw : 12500 mW\n",
+            12.5,
+        ),
+        (
+            "Status and Counters - Port Power Status for port 1\n"
+            "Power Enable : Yes\nDetection Status : Delivering\nPower : 8500 mW\n",
+            8.5,
+        ),
+    ],
+)
+def test_poe_status_converts_milliwatts_to_watts(output: str, expected: float) -> None:
+    state = parse_poe_status(output, "1")
+    assert state.watts == pytest.approx(expected)
+
+
+def test_interface_status_accepts_trunk_member_suffix() -> None:
+    from aruba2930f_backup.port_control import parse_interface_status
+
+    output = "Port Type | Alert Enabled Status Mode\n1-Trk1 100/1000T | No Yes Up 1000FDx\n"
+    state = parse_interface_status(output, "1")
+    assert state.port_type == "100/1000T"
+    assert state.enabled is True
+    assert state.link_status == "Up"

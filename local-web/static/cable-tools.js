@@ -121,11 +121,34 @@
     cards.set(key,card);
     if (restoreFocus) card.querySelector('summary')?.focus({preventScroll:true});
   }
+  function parsedTargetKeys(targets) {
+    const keys=new Set();
+    for (const line of String(targets || '').split(/\r?\n/)) {
+      const trimmed=line.trim();
+      if (!trimmed) continue;
+      const parts=trimmed.split(/\s+/);
+      if (parts.length<2) return null;
+      const endpointParts=parts[0].split(':');
+      if (endpointParts.length>2 || !endpointParts[0]) return null;
+      const portNum=endpointParts.length===2 ? Number(endpointParts[1]) : 22;
+      if (!Number.isInteger(portNum) || portNum<1 || portNum>65535) return null;
+      const address=portNum===22 ? endpointParts[0] : endpointParts[0]+':'+portNum;
+      const ports=parts.slice(1).join(',').split(',').map(p=>p.trim()).filter(Boolean);
+      if (!ports.length || ports.some(p=>!controlPortSupported(p))) return null;
+      for (const port of ports) keys.add(address+'|'+port);
+    }
+    return keys;
+  }
   function matchesResumedScope(rows) {
     const scope=window.portTools.cableScope();
     if (!scope.targets) return true;
-    const keys=groupKeys(scope.groups || []);
-    return rows.every(row=>keys.has(portKey(row)));
+    if (scope.groups) {
+      const keys=groupKeys(scope.groups);
+      return rows.every(row=>keys.has(portKey(row)));
+    }
+    const keys=parsedTargetKeys(scope.targets);
+    if (keys) return rows.every(row=>keys.has(portKey(row)));
+    return resumedRun?.scope===scope.targets;
   }
   function showProgress(id,rows,resumed=false) {
     if (ui.jobId!==id || !Array.isArray(rows) || !rows.length) return;

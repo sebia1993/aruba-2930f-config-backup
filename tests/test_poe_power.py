@@ -783,3 +783,17 @@ def test_lldp_accepts_trunk_local_port_and_multiline_system_description():
     (neighbor,) = parse_lldp_neighbors(output, "13")
     assert "Cisco Systems" in neighbor.system_description
     assert "http://www.cisco.com/techsupport" in neighbor.system_description
+
+
+def test_two_column_short_power_labels_split_second_column():
+    output = (
+        "Status and Configuration Information for port 13\n"
+        "  Power Enable             : Yes                 PoE Port Status      : Delivering\n"
+        "  PSE Allocated Power      : 25.5 W              PSE TLV Configured   : dot3\n"
+        "  PD Requested Power       : 25.5 W              PSE TLV Sent Type    : dot3\n"
+        "  PSE Reserved Power       : 25.5 W              PD Power Draw        : 8.7 W\n"
+    )
+    evidence = parse_power_evidence(output, "13")
+    assert evidence.allocated_watts == Decimal("25.5")
+    assert evidence.requested_watts == Decimal("25.5")
+    assert evidence.issues == ()

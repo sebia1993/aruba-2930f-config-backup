@@ -9,6 +9,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -284,7 +285,7 @@ class HostKeyStore:
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            Path(temp_name).replace(self.path)
+            _replace_with_retry(Path(temp_name), self.path)
         except OSError as exc:
             raise CollectionFailure(
                 ErrorCode.HOST_KEY_REJECTED,
@@ -294,6 +295,18 @@ class HostKeyStore:
             if temp_name:
                 with suppress(OSError):
                     Path(temp_name).unlink(missing_ok=True)
+
+
+def _replace_with_retry(source: Path, target: Path, *, attempts: int = 5) -> None:
+    """Retry atomic file replacement briefly when Windows AV/readers lock the target."""
+    for attempt in range(attempts):
+        try:
+            source.replace(target)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.02 * (attempt + 1))
 
 
 class ParamikoHostKeyProbe:

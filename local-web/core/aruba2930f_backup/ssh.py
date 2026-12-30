@@ -522,6 +522,14 @@ def _read_verified_exec_prompt(connection: Any) -> str:
     return prompt
 
 
+_LOGIN_PROMPT_TAIL_RE = (
+    r"(?:^|[\r\n])[^\r\n>#]*[^\s#\r\n>]"
+    r"(?:[ \t]|\x1b\[[0-?]*[ -/]*[@-~])*[>#]"
+    r"(?:[ \t]|\x1b\[[0-?]*[ -/]*[@-~])*\Z"
+)
+_LOGIN_BANNER_OR_PROMPT_RE = rf"(?i:any key to continue)|{_LOGIN_PROMPT_TAIL_RE}"
+
+
 def _prepare_aruba_login(connection: Any, connect_timeout: float) -> None:
     """Apply only the banner/ANSI portion of Netmiko's HP ProCurve preparation."""
 
@@ -538,7 +546,7 @@ def _prepare_aruba_login(connection: Any, connect_timeout: float) -> None:
 
     try:
         data = reader(
-            pattern=r"(?i:any key to continue)|[>#]",
+            pattern=_LOGIN_BANNER_OR_PROMPT_RE,
             read_timeout=min(3.0, connect_timeout),
         )
     except Exception as exc:
@@ -549,7 +557,7 @@ def _prepare_aruba_login(connection: Any, connect_timeout: float) -> None:
     if re.search(r"any key to continue", data, flags=re.IGNORECASE):
         connection.write_channel(getattr(connection, "RETURN", "\n"))
         try:
-            reader(pattern=r"[>#]", read_timeout=min(3.0, connect_timeout))
+            reader(pattern=_LOGIN_PROMPT_TAIL_RE, read_timeout=min(3.0, connect_timeout))
         except Exception as exc:
             if _is_read_timeout(exc):
                 raise CollectionFailure(

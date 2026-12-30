@@ -793,3 +793,47 @@ def test_prompt_inside_banner_exec_waits_for_remaining_config(tmp_path) -> None:
         session.send_show("show running-config")
         == 'Running configuration:\nhostname "edge-lab"\nbanner exec ^\nedge-lab#\n^\ninterface 24'
     )
+
+
+def test_login_banner_with_hashes_does_not_stop_before_press_any_key(tmp_path) -> None:
+    class RegexBannerConnection(FakeConnection):
+        RETURN = "\n"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.ansi_escape_codes = False
+            self._stream = [
+                "Copyright Hewlett Packard Enterprise\r\n",
+                "##########################################\r\n",
+                "# Authorized Access Only - Switch #1     #\r\n",
+                "##########################################\r\n",
+                "Press any key to continue",
+            ]
+            self._after_enter = ["\r\n\x1b[2Kedge-lab# \x1b[24;11H"]
+            self._buffer = ""
+            self.enter_sent = False
+
+        def write_channel(self, value: str) -> None:
+            super().write_channel(value)
+            if value == "\n":
+                self.enter_sent = True
+                self._stream.extend(self._after_enter)
+
+        def read_until_pattern(self, *, pattern: str, read_timeout: float) -> str:
+            self.calls.append(("read_until_pattern", pattern, read_timeout))
+            while True:
+                if self._buffer and re.search(pattern, self._buffer):
+                    matched = self._buffer
+                    self._buffer = ""
+                    return matched
+                if not self._stream:
+                    raise TimeoutError(f"Pattern not matched: {pattern}")
+                self._buffer += self._stream.pop(0)
+
+    connection = RegexBannerConnection()
+    session = make_session(tmp_path, connection)
+
+    session.connect()
+
+    assert connection.enter_sent is True
+    assert session.get_prompt() == "edge-lab#"

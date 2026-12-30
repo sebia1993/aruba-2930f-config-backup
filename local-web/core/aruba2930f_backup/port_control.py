@@ -312,16 +312,17 @@ def parse_poe_status(output: str, interface: str) -> PoEState:
     detection_fields = re.findall(
         r"\b(Detection Status|PoE Port Status)[ \t]*:", output, re.IGNORECASE
     )
-    # The configuration format places PD draw in the second column. Reserved
-    # PSE power is a separate field, never the measured draw or legacy Power.
+    # The configuration format places PD draw in the second column. Reserved,
+    # allocated, actual, and requested power labels are separate fields, never
+    # the measured draw or legacy Power.
     power_output = re.sub(
-        r"\bPSE[ \t]+Reserved[ \t]+Power(?=[ \t]*:)",
-        "PSE_RESERVED_POWER",
+        r"\b(?:PSE[ \t]+(?:Reserved|Allocated|Actual)|PD[ \t]+Requested)[ \t]+Power(?=[ \t]*:)",
+        "OTHER_POE_POWER",
         output,
         flags=re.IGNORECASE,
     )
     powers = re.findall(
-        rf"\b{power_label}[ \t]*:[ \t]*([\d.]+)[ \t]*W\b",
+        rf"\b{power_label}[ \t]*:[ \t]*([\d.]+)[ \t]*(mW|W)\b",
         power_output,
         re.IGNORECASE,
     )
@@ -338,10 +339,13 @@ def parse_poe_status(output: str, interface: str) -> PoEState:
         raise _invalid_status("PoE 공급 상태를 해석하지 못했습니다.")
     watts: float | None = None
     if powers:
+        raw_value, unit = powers[0]
         try:
-            watts = float(powers[0])
+            watts = float(raw_value)
         except ValueError as exc:
             raise _invalid_status("PoE 소비 전력 값을 해석하지 못했습니다.") from exc
+        if unit.casefold() == "mw":
+            watts /= 1000.0
         if not isfinite(watts) or watts < 0:
             raise _invalid_status("PoE 소비 전력 값이 올바르지 않습니다.")
     status = detection[0].title() if detection else "사용 안 함"

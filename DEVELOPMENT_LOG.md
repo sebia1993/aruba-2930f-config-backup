@@ -1,5 +1,12 @@
 # 개발 기록
 
+## 2026-12-31 07:24 KST · 감사 후속 결함(중간·낮음) 추가 수정 (개발 브랜치)
+
+- 선행 커밋 `059a5e0`의 [PR #145](https://github.com/sebia1993/aruba-2930f-config-backup/pull/145) Windows Server CI([Run 52717142542](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/52717142542): `Windows x64 validation and package`, `Windows single EXE installation and lifecycle` 16단계)와 CodeQL([Run 52717136025](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/52717136025)) 전체 통과를 확인한 뒤, 남은 감사 항목을 일괄 보완했다. 배포 버전과 정식 릴리스는 변경하지 않았다.
+- **PoE·SSH·호스트 키 및 데스크톱 코어 동기화:** 양쪽 `port_control.py`/`poe_power.py`에서 `PSE Allocated Power`/`PD Requested Power`/`PSE Actual Power` 단축 라벨 충돌 방지, 2열 분리 및 `mW`→`W` 변환을 추가했다. 양쪽 `ssh.py`의 `_prepare_aruba_login()`이 `Press any key to continue` 이전 배너의 `#`/`>` 문자에서 조기 종료되지 않도록 끝단 프롬프트 패턴으로 좁혔다. 양쪽 `hostkeys.py`의 원자적 교체에 Windows 일시 잠금(`PermissionError`) 재시도를 추가하고, 데스크톱 `src/`에 `JL320A` 미확인 호스트명 지원(`batch_port_control.py`), `-Trk<N>` 포트 행(`port_control.py`), `remove_reviewed`/`expected_fingerprint`(`hostkeys.py`), 정확 일치 `up`/`down` 판정(`port_status_mapper.py`)을 반영했다.
+- **백업 이력·Ping 인벤토리·설치 빌드·UI:** `backup_history.py`가 손상된 `.xlsx`의 `zlib.error`/`InvalidFileException`/`EOFError`/`TypeError`를 파일 단위로 건너뛰도록 보강하고, `ping_inventory_import.py`의 수식 접두사 차단을 공백/탭 뒤 `=`, `+`, `-`, `@`까지 확장했다. `tools/build-installer.ps1`은 추적 중인 작업 트리에 미커밋 변경이 있으면 기본 거부(`-AllowDirty` 선택)하고 `distribution-info.json`에 `sourceTreeDirty`를 기록한다. 프런트엔드는 `backup.run` 실패/재연결 시 `#backupDeviceProgress` 숨김(`backup-tools.js`, `app.js`), 호스트 키 일괄 검토·제거 버튼 `dataset.job` 및 초기 비활성화(`app.js`), `matrix.html` 단일 포트 재조회 버튼의 `retryBusy` 분리 잠금, `cable-tools.js`의 `groups` 미포함 직접/원문 대상 `matchesResumedScope` 판정을 수정했다.
+- **Linux 자동 검증 결과 (Python 3.14.10):** `tools/check_version.py`, `tools/check_no_secrets.py`, `ruff check .`, `ruff format --check .`(294개), `mypy src shared/src`(39개), `node --check static/*.js`, `node --test tests/*.cjs`(39/39 통과), 데스크톱 `pytest --cov`(1,314 통과, Linux PowerShell 1건 건너뜀, 분기 커버리지 87.84%), 로컬 웹 `unittest`(539건 중 기존 Windows 전용 오류 6건·건너뜀 3건 제외 530건 통과). 최종 커밋의 Windows Server CI 결과는 PR #145에 기록하며, 실제 Windows 11 PC와 실장비 검증은 별도 현장 확인 범위다.
+
 ## 2026-12-30 18:01 KST · 감사 우선순위 결함 일괄 수정 (개발 브랜치)
 
 - web-v1.41.1 `79875e7` 기준으로 우선순위가 높은 결함(높음 9건 전체 및 주요 중간 결함)을 수정하고 회귀 테스트를 추가했다. 배포 버전과 정식 릴리스는 변경하지 않았다.

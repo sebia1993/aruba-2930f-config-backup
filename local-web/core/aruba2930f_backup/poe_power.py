@@ -130,7 +130,9 @@ _POE_COLUMNS = {
     "alloc by actual": "PoE Value Config",
     "med lldp detect": "PD TLV Sent Type",
     "pse allocated power value": "PSE TLV Configured",
+    "pse allocated power": "PSE TLV Configured",
     "pd requested power value": "PSE TLV Sent Type",
+    "pd requested power": "PSE TLV Sent Type",
     "pse reserved power": "PD Power Draw",
 }
 

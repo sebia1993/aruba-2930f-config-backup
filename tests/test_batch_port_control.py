@@ -478,3 +478,20 @@ def test_batch_emits_current_port_stages_without_credentials(tmp_path: Path) -> 
         (0, SWITCH.endpoint, "12", "apply"),
     ]
     assert CREDS.password not in repr(stages)
+
+
+def test_unknown_hostname_poe_on_accepts_supported_jl320a_model() -> None:
+    from aruba2930f_backup.batch_port_control import BatchTarget
+    from aruba2930f_backup.validation import SUPPORTED_MODELS
+
+    target = BatchTarget(
+        target=SWITCH,
+        interface="1/1",
+        expected_hostname="확인 불가",
+        expected_enabled=True,
+        expected_poe_enabled=False,
+        fingerprint="SHA256:approved-fixture",
+        expected_model=SUPPORTED_MODELS["JL320A"],
+        allow_unknown_hostname=True,
+    )
+    assert target.expected_model == SUPPORTED_MODELS["JL320A"]

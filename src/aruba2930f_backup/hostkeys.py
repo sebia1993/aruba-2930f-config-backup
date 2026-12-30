@@ -9,6 +9,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -172,7 +173,9 @@ class HostKeyStore:
                 )
             return tuple(approved)
 
-    def remove(self, endpoint: str | DeviceTarget) -> bool:
+    def remove(
+        self, endpoint: str | DeviceTarget, *, expected_fingerprint: str | None = None
+    ) -> bool:
         """Explicitly forget one endpoint so a newly probed key can be reviewed."""
 
         key = endpoint.endpoint if isinstance(endpoint, DeviceTarget) else endpoint.strip()
@@ -180,9 +183,32 @@ class HostKeyStore:
             endpoints = self._read_endpoints()
             if key not in endpoints:
                 return False
+            if (
+                expected_fingerprint is not None
+                and endpoints[key]["fingerprint"] != expected_fingerprint
+            ):
+                raise CollectionFailure(
+                    ErrorCode.HOST_KEY_CHANGED,
+                    "The stored fingerprint changed after review. Reload the approved key list.",
+                )
             del endpoints[key]
             self._write_endpoints(endpoints)
             return True
+
+    def remove_reviewed(self, selected: dict[str, str]) -> None:
+        """Apply an explicit multi-row removal only if every displayed pin still matches."""
+        with self._lock, host_key_transaction(self.path):
+            endpoints = self._read_endpoints()
+            if not selected or any(
+                endpoints.get(key, {}).get("fingerprint") != pin for key, pin in selected.items()
+            ):
+                raise CollectionFailure(
+                    ErrorCode.HOST_KEY_CHANGED,
+                    "저장된 지문이 바뀌었습니다. 목록을 다시 검토하세요.",
+                )
+            for key in selected:
+                del endpoints[key]
+            self._write_endpoints(endpoints)
 
     def _read_endpoints(self) -> dict[str, dict[str, Any]]:
         if not self.path.exists():
@@ -251,7 +277,7 @@ class HostKeyStore:
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            Path(temp_name).replace(self.path)
+            _replace_with_retry(Path(temp_name), self.path)
         except OSError as exc:
             raise CollectionFailure(
                 ErrorCode.HOST_KEY_REJECTED,
@@ -261,6 +287,18 @@ class HostKeyStore:
             if temp_name:
                 with suppress(OSError):
                     Path(temp_name).unlink(missing_ok=True)
+
+
+def _replace_with_retry(source: Path, target: Path, *, attempts: int = 5) -> None:
+    """Retry atomic file replacement briefly when Windows AV/readers lock the target."""
+    for attempt in range(attempts):
+        try:
+            source.replace(target)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.02 * (attempt + 1))
 
 
 class ParamikoHostKeyProbe:

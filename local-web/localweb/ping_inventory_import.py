@@ -87,7 +87,7 @@ def _preview_rows(data, mapping):
                 continue
             value = cells[column].strip(" ") if column < len(cells) else ""
             try:
-                if value.startswith("="):
+                if value.lstrip().startswith(("=", "+", "-", "@")):
                     raise InventoryInputError("수식 대신 값을 입력하세요.")
                 row[key] = value[:100]
                 if key == "hostname":
