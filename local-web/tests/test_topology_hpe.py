@@ -30,10 +30,7 @@ def sample(n):
         path = Path(folder) / "switch.txt"
         path.write_text(capture(n), encoding="utf-8")
         session = Replay(path)
-        with patch("socket.socket", side_effect=AssertionError("unexpected network access")):
-            device = collect_switch(
-                session, DeviceTarget(f"192.0.2.{n}"), session.credentials, Event()
-            )
+        device = collect_switch(session, DeviceTarget(f"192.0.2.{n}"), session.credentials, Event())
         assert not session.missing
         return device
 
@@ -45,7 +42,9 @@ def reported(**fields):
 
 class HpeReferenceTests(unittest.TestCase):
     def test_parallel_links_from_two_independent_transcripts(self):
-        devices = [sample(1), sample(2)]
+        # Browser tests also reuse sample() while their loopback server accepts connections.
+        with patch("socket.socket", side_effect=AssertionError("unexpected network access")):
+            devices = [sample(1), sample(2)]
         self.assertEqual([len(d["ports"]) for d in devices], [52, 28])
         for d in devices:
             self.assertEqual(d["detail_retries"], {"lldp": 0, "optic": 0})

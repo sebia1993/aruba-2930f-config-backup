@@ -1,0 +1,24 @@
+#topologyAssets .asset-summary, #topologyAssets .asset-page {
+  display:flex; align-items:center; flex-wrap:wrap; gap:5px 14px;
+  font-size:13px; font-variant-numeric:tabular-nums;
+}
+#topologyAssets .asset-summary { margin-bottom:8px }
+#topologyAssets .asset-summary:only-child { margin:0 }
+#topologyAssets .topo-line label { min-width:0 }
+#topologyAssets .topo-line label:last-child { flex-grow:2 }
+#topologyAssets .asset-page { margin:9px 0 6px; gap:6px }
+#topologyAssets .asset-page span { margin-right:auto }
+#topologyAssetList { max-height:255px; overflow:auto; display:grid; gap:4px }
+#topologyAssetList button {
+  display:grid; grid-template-columns:1.15fr .9fr 1fr 1.75fr; gap:5px 12px;
+  align-items:center; padding:8px 11px; font-size:13px; font-weight:600; white-space:normal;
+  text-align:left; min-width:0; background:var(--surface); border-color:var(--stroke);
+}
+#topologyAssetList button:hover { background:var(--hover) }
+#topologyAssetList button:focus-visible { outline-offset:-3px }
+#topologyAssetList small { display:block; font-size:12px; font-weight:400; color:var(--muted) }
+#topologyAssetList span:last-child { font-size:12px; font-weight:500 }
+@media (max-width:750px) {
+  #topologyAssetList button { grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px 10px }
+  #topologyAssets .asset-page span { width:100% }
+}

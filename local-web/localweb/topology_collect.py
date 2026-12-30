@@ -242,19 +242,22 @@ def _media(distance, kind):
     # Report supported media only. Do not infer measured length, grade or installed fiber.
     multi = re.search(r"\b(?:MMF?|multi[- ]?mode|(?:50|62\.5)\s*[uµμ]m|OM[1-5])\b", distance, re.I)
     single = re.search(r"\b(?:SMF?|single[- ]?mode|9\s*[uµμ]m|OS[12])\b", distance, re.I)
-    if not multi and not single:
+    source = "device" if multi or single else "type"
+    if source == "type":
         multi = kind in {"10G-SR", "1G-SX"}
         single = kind in {"1G-LH", "10G-LR", "10G-ER"}
-    return " / ".join(
+    media = " / ".join(
         label
         for supported, label in ((multi, "멀티모드 (MMF)"), (single, "싱글모드 (SMF)"))
         if supported
     )
+    return media, source if media else ""
 
 
 def _optic(data):
     kind = _kind(data.get("type", ""))
     distance = data.get("distance", "").rstrip(",")
+    media, source = _media(distance, kind)
     wavelength = re.findall(
         r"\b([1-9][0-9]*(?:\.[0-9]+)?)\s*nm\b", data.get("wavelength", ""), re.I
     )
@@ -265,7 +268,8 @@ def _optic(data):
         "connector": data.get("connector", ""),
         "wavelength": ", ".join(v + " nm" for v in wavelength),
         "distance": distance,
-        "media": _media(distance, kind),
+        "media": media,
+        "media_source": source,
         "diagnostic": data.get("diagnostic", ""),
         "tx": power_reading(data.get("tx", "")),
         "rx": power_reading(data.get("rx", "")),

@@ -37,3 +37,61 @@ test('large synthetic inventory and failed node',()=>{
   many[1].error='timeout';
   assert.deepEqual(network({nodes:many,edges}).path('0','ap299'),[]);
 });
+
+const {checks} = require('../static/topology-insights.js');
+const port=(node,port,patch={})=>({node,port,link:'Up',medium:'fiber',
+  optic:{rx:'0 dBm',limits:{rx:{low_warning:-10}}},...patch});
+const finding=(code,level='warning',side='a',recent=false)=>({code,side,level,recent,message:code});
+const pair=(id,findings,a=port('A',id),b=port('B',id))=>({id,state:'both',a,b,findings});
+const checkRows=(edges,issues=[])=>checks({edges,issues},end=>end.mockTrend,
+  raw=>raw==='0 dBm'?0:null);
+
+test('current alarms precede low power, discrepancies, insufficient evidence and history',()=>{
+  const items=[
+    pair('history',[finding('tx','alarm','b',true)]),
+    pair('absent',[],port('A','2',{optic:{rx:''}})),
+    pair('model',[finding('hpe')]),
+    pair('warning',[finding('rx')]),
+    pair('alarm',[finding('rx','alarm')])
+  ];
+  const original=JSON.stringify(items);
+  const rows=checkRows(items);
+  assert.deepEqual(rows.map(r=>r.kind),['alarm','warning','mismatch','hold','recent']);
+  assert.equal(rows[0].item.id,'alarm');
+  assert.equal(rows.at(-1).end.node,'B');
+  assert.equal(JSON.stringify(items),original);
+});
+
+test('distinct parallel links and non-LLDP modules survive port evidence deduplication',()=>{
+  const a=port('A','1');
+  const f=finding('tx');
+  const rows=checkRows([pair('1',[f,finding('speed','warning','')],a),
+    pair('2',[finding('speed','warning','')])],[
+    {endpoint:a,findings:[f]}, {endpoint:port('Q','9'),findings:[finding('hpe')]}
+  ]);
+  assert.equal(rows.length,4);
+  assert.equal(rows.filter(r=>r.kind==='mismatch').length,3);
+  assert.equal(rows.find(r=>r.issue).end.node,'Q');
+});
+
+test('missing criteria are not failures and a zero reading with a zero threshold is usable',()=>{
+  const a=port('A','1',{optic:{rx:'0 dBm',limits:{rx:{high_alarm:0}}}});
+  const b=port('B','2',{optic:{rx:'0 dBm'}});
+  const c=port('C','3',{medium:'copper',optic:{type:'1G-T'}});
+  const d=port('D','4',{medium:'unknown',optic:null});
+  const rows=checkRows([pair('1',[],a,b),pair('2',[],c,d)]);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].end,b);
+  assert.equal(rows[0].kind,'hold');
+  assert.match(rows[0].message,/기준/);
+  assert.equal(checkRows([]).length,0);
+});
+
+test('continuous RX decline is a trend even without limits, not a device alarm',()=>{
+  const a=port('A','1',{mockTrend:{falling:true,delta:-0.5},optic:{rx:'0 dBm'}});
+  const b=port('B','2',{mockTrend:{falling:false,delta:-1}});
+  const rows=checkRows([pair('1',[],a,b)]);
+  assert.deepEqual(rows.map(r=>r.kind),['falling','hold']);
+  assert.match(rows[0].message,/0.5/);
+  assert.equal(rows[0].end,a);
+});

@@ -203,7 +203,8 @@ def check_insights(page, shots):
     page.locator("#dismissStatus").click()
     page.locator("#topologySearch").fill("AP-201")
     tool(page, "Findings").click()
-    findings = page.locator("#topologyFindings button")
+    findings = page.locator("#topologyFindings button[data-check]:not([data-check=hold])")
+    expect(page.locator("#topologyFindings button[data-check=hold]")).to_have_count(3)
     expect(findings).to_have_count(2)
     findings.first.click()
     expect(count).to_contain_text("5 / 5")
@@ -211,6 +212,11 @@ def check_insights(page, shots):
     expect(detail).to_contain_text("상한 주의 0 dBm")
     expect(page.locator("#topologyScene .topo-flagged.link-tag")).to_have_count(1)
     shot(page, shots, "evidence")
+    edge["findings"] = edge["findings"][1:]
+    page.evaluate("result => topologyTools.finish(result, false)", demo)
+    expect(page.locator("#topologyScene .topo-flagged.link-tag")).to_have_count(0)
+    expect(findings).to_have_count(1)
+    expect(findings.first).to_contain_text("최근 이력")
     for link in demo["edges"][:2]:
         link["findings"] = [
             {"side": "", "level": "warning", "code": "speed", "message": "양쪽 속도 차이"}
