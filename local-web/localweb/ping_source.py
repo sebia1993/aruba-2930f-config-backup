@@ -16,7 +16,7 @@ from .ping_tools import MAX_OUTPUT, unicast_ipv4
 _VLAN_HEADER = re.compile(r"VLAN ID\s+Name\s*\|\s*Status\s+Voice\s+Jumbo", re.I)
 _IP_HEADER = re.compile(
     r"VLAN\s*\|\s*IP Config\s+IP Address\s+Subnet Mask"
-    r"(?:\s+(?:Proxy ARP|Std\s+Local))?",
+    r"(?:\s*\|?\s*(?:Proxy ARP|Std\s+Local))?",
     re.I,
 )
 _DIVIDER = re.compile(r"[-+ ]+")
@@ -29,7 +29,8 @@ _IP_ROW = re.compile(
     r"([^|]+?)\s*\|\s*(Manual|DHCP/Bootp|Disabled)(?:\s+(.*))?",
     re.I,
 )
-_ADDRESS_ROW = re.compile(r"([0-9.]{7,15})\s+([0-9.]{7,15})(?:\s+(?:Yes|No)){0,2}", re.I)
+_NO_ADDRESS_TAIL = re.compile(r"(?:\|\s*)?(?:Yes|No)(?:\s+(?:Yes|No))?", re.I)
+_ADDRESS_ROW = re.compile(r"([0-9.]{7,15})\s+([0-9.]{7,15})(?:\s*\|?\s*(?:Yes|No)){0,2}", re.I)
 _ERROR = "Source 주소의 VLAN 및 활성 IPv4 정보를 확인할 수 없습니다."
 
 
@@ -89,10 +90,14 @@ def parse_owned_ipv4(
             raise ValueError(_ERROR)
         seen_names.add(name)
         if mode == "disabled":
-            if detail and not _ADDRESS_ROW.fullmatch(detail):
+            if (
+                detail
+                and not _NO_ADDRESS_TAIL.fullmatch(detail)
+                and not _ADDRESS_ROW.fullmatch(detail)
+            ):
                 raise ValueError(_ERROR)
             continue
-        if not detail:
+        if not detail or (mode == "dhcp/bootp" and _NO_ADDRESS_TAIL.fullmatch(detail)):
             if mode == "dhcp/bootp":
                 continue
             raise ValueError(_ERROR)

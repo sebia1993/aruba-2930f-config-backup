@@ -153,8 +153,16 @@ class LongHistory:
             db.execute(
                 "UPDATE ping_long_policy SET days=?,max_mb=? WHERE singleton=1", (days, max_mb)
             )
+            self.prune(db, days=days, max_mb=max_mb)
         self._policy = {"days": days, "maxMb": max_mb}
         return self.policy()
+
+    @staticmethod
+    def _used_bytes(db):
+        return (
+            db.execute("PRAGMA page_count").fetchone()[0]
+            - db.execute("PRAGMA freelist_count").fetchone()[0]
+        ) * db.execute("PRAGMA page_size").fetchone()[0]
 
     @staticmethod
     def delete_completed(db, key):
@@ -167,8 +175,10 @@ class LongHistory:
         db.execute("DELETE FROM ping_long_runs WHERE id=?", (key,))
         return True
 
-    def prune(self, db, *, at=None):
-        cutoff = ((at or datetime.now(UTC)) - timedelta(days=self._policy["days"])).isoformat(
+    def prune(self, db, *, at=None, reserve=0, days=None, max_mb=None):
+        keep_days = self._policy["days"] if days is None else days
+        limit_mb = self._policy["maxMb"] if max_mb is None else max_mb
+        cutoff = ((at or datetime.now(UTC)) - timedelta(days=keep_days)).isoformat(
             timespec="milliseconds"
         )
         expired = db.execute(
@@ -178,6 +188,17 @@ class LongHistory:
         ).fetchall()
         for row in expired:
             self.delete_completed(db, row[0])
+        limit = limit_mb * 1024 * 1024
+        if self._used_bytes(db) + reserve >= limit:
+            oldest = db.execute(
+                """SELECT id FROM ping_long_runs
+                   WHERE state IN ('done','cancelled','failed','interrupted')
+                   ORDER BY COALESCE(finished_at,started_at) ASC, id ASC"""
+            ).fetchall()
+            for row in oldest:
+                if self._used_bytes(db) + reserve < limit:
+                    break
+                self.delete_completed(db, row[0])
 
     def connect(self):
         return history_connection(self.path)

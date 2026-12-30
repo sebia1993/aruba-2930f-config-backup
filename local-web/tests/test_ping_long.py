@@ -748,3 +748,76 @@ class LongPingTests(unittest.TestCase):
         self.assertTrue(self.engine.preview(self.settings)["overDeadline"])
         self.settings["plan"]["options"] = {"concurrency": 1}
         self.assertGreaterEqual(self.engine.preview(self.settings)["initialEta"], 100000)
+
+    def test_submit_commits_prune_before_wal_disk_check_and_retention_prunes(self):
+        self.settings["count"] = 1
+        self.start()
+        self.tick()
+        first = self.key
+        history = self.engine.history
+        with history.connect() as db:
+            db.execute(
+                "UPDATE ping_long_runs SET finished_at='2020-01-01T00:00:00.000+00:00' WHERE id=?",
+                (first,),
+            )
+        limit = history.policy()["maxMb"] * 1024 * 1024
+        # Force _check_disk into the page-count branch; a separate WAL snapshot before commit
+        # would still count the expired run and fail the disk check.
+        self.key = "f" * 32
+        with (
+            patch.object(
+                history,
+                "_used_bytes",
+                side_effect=lambda db: (
+                    db.execute("SELECT count(*) FROM ping_long_runs").fetchone()[0] * limit
+                ),
+            ),
+            patch.object(
+                type(history.path),
+                "stat",
+                return_value=SimpleNamespace(st_size=limit),
+            ),
+        ):
+            self.start()
+        with history.connect() as db:
+            self.assertIsNone(
+                db.execute("SELECT 1 FROM ping_long_runs WHERE id=?", (first,)).fetchone()
+            )
+        self.tick()
+        second = self.key
+        with history.connect() as db:
+            db.execute(
+                "UPDATE ping_long_runs SET finished_at='2020-01-01T00:00:00.000+00:00' WHERE id=?",
+                (second,),
+            )
+        history.set_retention(7, 64)
+        with history.connect() as db:
+            self.assertIsNone(
+                db.execute("SELECT 1 FROM ping_long_runs WHERE id=?", (second,)).fetchone()
+            )
+
+    def test_storage_failed_keeps_stopping_while_other_slot_runs_and_preserves_other_lease(self):
+        self.settings["plan"]["destinations"].append({"ip": "198.51.100.20"})
+        self.start()
+        run = self.engine.run
+        other = SimpleNamespace(series=run.series[1], event=SimpleNamespace(set=lambda: None))
+        run.slots[other.series.slot_key] = other
+        with self.jobs.lock:
+            self.jobs.active = run.lease
+            self.engine._storage_failed(run)
+        self.assertEqual(run.state, "stopping")
+        from localweb.ping_analysis import analysis_request
+
+        with self.assertRaises(ValueError):
+            analysis_request(
+                self.engine.history.path,
+                "delete",
+                {"run": run.key, "confirm": True},
+                jobs=self.jobs,
+            )
+        # If another job owns jobs.active, _release must not clear it.
+        with self.jobs.lock:
+            self.jobs.active = "other-job"
+            self.engine._release(run, other)
+            self.assertEqual(self.jobs.active, "other-job")
+            self.jobs.active = None

@@ -302,9 +302,9 @@ class Jobs:
 
     def claim_shutdown(self):
         with self.lock:
-            self.long_ping.stop("SERVER_SHUTDOWN")
             if self.active:
                 raise Busy("작업을 마치거나 취소한 후 서버를 종료하세요.")
+            self.long_ping.stop("SERVER_SHUTDOWN")
             self.invalidate_pending("서버 종료로 예약을 취소했습니다.")
             if self.ping_batch:
                 self.ping_batch.stop("SERVER_SHUTDOWN")
@@ -384,11 +384,19 @@ class Jobs:
         self.cancel_event = Event()
         self.operations.reset_job_progress()
         self.recent[key]["state"] = "running"
-        Thread(
-            target=self._run,
-            args=(key, action, body, self.cancel_event, persist, queued),
-            daemon=True,
-        ).start()
+        try:
+            Thread(
+                target=self._run,
+                args=(key, action, body, self.cancel_event, persist, queued),
+                daemon=True,
+            ).start()
+        except Exception:
+            self.active = None
+            self.cancel_event = None
+            self.recent[key]["state"] = "uncertain" if key in self.manual else "failed"
+            self.recent[key]["finished"] = now()
+            self.recent[key]["error"] = "작업 스레드를 시작하지 못했습니다."
+            raise
 
     def _next_manual(self):
         self._expire_pending()
@@ -1226,6 +1234,7 @@ class Jobs:
         result, error, state = None, "", "done"
         failure_code = None
         uncertain_failure = False
+        trace_purpose = body.get("purpose") if isinstance(body, dict) else None
         try:
             if action in {
                 "ports.query",
@@ -1469,7 +1478,7 @@ class Jobs:
                     )
                 ):
                     self.monitor = None
-                if action == "ping.trace" and body.get("purpose") == "event" and result:
+                if action == "ping.trace" and trace_purpose == "event" and result:
                     # Run-owned route details follow the history retention/deletion policy.
                     result = {"state": result["state"]}
                 # Progress is reset before each job and starts only after target validation.

@@ -349,6 +349,34 @@ _LLDP_SECTION_HEADINGS = frozenset(
         "med information detail",
     }
 )
+_LLDP_KNOWN_LABELS = frozenset(
+    {
+        "local port",
+        "chassistype",
+        "chassisid",
+        "porttype",
+        "portid",
+        "sysname",
+        "system descr",
+        "portdescr",
+        "pvid",
+        "system capabilities supported",
+        "system capabilities enabled",
+        "type",
+        "address",
+        "management address",
+        "management addresses",
+        "mgmt address",
+        "management ip address",
+        "endpoint class",
+        "vlan",
+        "network policy",
+        "location",
+        "extended power",
+        "inventory",
+    }
+)
+_TRUNK_SUFFIX = re.compile(r"-Trk[1-9][0-9]*$", re.IGNORECASE)
 
 
 def _neighbor(block: list[str]) -> LLDPNeighbor:
@@ -358,19 +386,38 @@ def _neighbor(block: list[str]) -> LLDPNeighbor:
     enabled_capabilities: tuple[str, ...] | None = None
     in_management = False
     management_type: str | None = None
+    last_field: str | None = None
     for line in block[1:]:
         if not line.strip() or re.fullmatch(r"[\s=-]+", line):
+            last_field = None
             continue
         heading = line.strip().casefold()
         if heading in _LLDP_SECTION_HEADINGS:
             if management_type is not None:
                 raise _failure("LLDP 관리 주소의 Type/Address 쌍이 잘렸습니다.")
             in_management = heading == "remote management address"
+            last_field = None
             continue
         match = re.fullmatch(r"\s*([^:]+?)\s*:\s*(.*?)\s*", line)
         if match is None:
+            if last_field in ("system_description", "port_description"):
+                fields[last_field] = (
+                    f"{fields[last_field]}\n{line.strip()}" if fields[last_field] else line.strip()
+                )
+                continue
             raise _failure("LLDP 이웃 블록의 잘린 필드 또는 알 수 없는 행을 확인했습니다.")
         label, value = match[1].strip().casefold(), match[2]
+        if (
+            last_field == "system_description"
+            and label not in _NEIGHBOR_FIELDS
+            and label not in _POWER_LABELS
+            and label not in _LLDP_KNOWN_LABELS
+        ):
+            fields[last_field] = (
+                f"{fields[last_field]}\n{line.strip()}" if fields[last_field] else line.strip()
+            )
+            continue
+        last_field = None
         if in_management and label in ("type", "address"):
             if label == "type":
                 if management_type is not None:
@@ -392,6 +439,8 @@ def _neighbor(block: list[str]) -> LLDPNeighbor:
             if key in fields:
                 raise _failure("LLDP 이웃 식별 필드가 중복되어 연결할 수 없습니다.")
             fields[key] = value
+            if key in ("system_description", "port_description"):
+                last_field = key
         elif label == "system capabilities enabled":
             if enabled_capabilities is not None:
                 raise _failure("LLDP 이웃의 활성 역할 필드가 중복되었습니다.")
@@ -442,7 +491,7 @@ def parse_lldp_neighbors(output: str, interface: str) -> tuple[LLDPNeighbor, ...
     for line in lines[headers[0] + 1 :]:
         local = _LOCAL_PORT.fullmatch(line)
         if local:
-            if local[1] != interface:
+            if _TRUNK_SUFFIX.sub("", local[1]) != interface:
                 raise _failure("LLDP Local Port가 요청한 포트와 정확히 일치하지 않습니다.")
             blocks.append([line])
         elif blocks:

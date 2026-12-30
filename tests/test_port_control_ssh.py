@@ -278,3 +278,44 @@ def test_lldp_cli_rejection_keeps_verified_session_for_next_port(tmp_path: Path)
     assert not connection.disconnected
     assert session.read_lldp("2") == "LLDP Remote Device Information Detail"
     assert connection.writes == [first, second]
+
+
+def test_exchange_ignores_stray_prompt_before_command_echo(tmp_path: Path) -> None:
+    command = "show interfaces brief"
+    connection = PortConnection(
+        {
+            command: [
+                "edge-lab#\n",
+                "",
+                f"{command}\n24 100/1000T | No Yes Up\nedge-lab#",
+            ]
+        }
+    )
+    session = make_port_session(tmp_path, connection)
+    assert session.read_interfaces() == "24 100/1000T | No Yes Up"
+
+
+def test_exchange_rejects_stray_prompt_without_any_command_echo(tmp_path: Path) -> None:
+    connection = PortConnection({"show interfaces brief": ["edge-lab#"]})
+    session = make_port_session(tmp_path, connection)
+    with pytest.raises(CollectionFailure) as caught:
+        session.read_interfaces()
+    assert caught.value.code is ErrorCode.COMMAND_TIMEOUT
+
+
+def test_change_port_accepts_originating_prompt_command_echoes(tmp_path: Path) -> None:
+    connection = PortConnection(
+        {
+            "configure terminal": ["edge-lab# configure terminal\nedge-lab(config)#"],
+            "interface 1/24 disable": [
+                "edge-lab(config)#\n",
+                "",
+                "edge-lab(config)# interface 1/24 disable\nedge-lab(config)#",
+            ],
+            "end": ["edge-lab(config)# end\nedge-lab#"],
+        }
+    )
+    session = make_port_session(tmp_path, connection)
+    session.change_port("1/24", "disable")
+    assert connection.writes == ["configure terminal", "interface 1/24 disable", "end"]
+    assert session.get_prompt() == "edge-lab#"

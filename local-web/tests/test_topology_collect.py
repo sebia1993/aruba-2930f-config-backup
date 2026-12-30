@@ -577,3 +577,53 @@ class TopologyCollectionTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, ErrorCode.CANCELLED)
         self.assertNotIn(PEER, self.written)
         self.channel.disconnect.assert_called_once()
+
+    def test_trunk_local_and_per_port_lldp_retry_preserve_port_identity_and_neighbor(self):
+        self.answers[OWN] = LOCAL.replace(" 1/A1     local", " 1/A1-Trk1 local")
+        self.answers[LLDP_SUMMARY] = "Invalid input"
+        self.answers[BULK_PEER] = "Invalid input"
+        self.answers[PEER] = HEADER + NEIGHBOR.replace(
+            "Local Port : 1/A1", "Local Port : 1/A1-Trk1"
+        )
+        device = self.read()
+        self.assertFalse(any("로컬 LLDP" in w for w in device["warnings"]))
+        port = next(p for p in device["ports"] if p["interface"] == "1/A1")
+        self.assertEqual(port["port_id"], "25")
+        self.assertEqual(port["lldp_status"], "ok")
+        self.assertEqual(port["neighbors"][0]["system_name"], "remote")
+
+    def test_four_column_transceiver_table_does_not_truncate_long_serial(self):
+        long_serial = "CN1234567890ABCD"
+        self.answers[SUMMARY] = (
+            "Transceiver Technical information:\n"
+            " Port   Type       Product    Serial\n"
+            " ------ ---------- ---------- ----------\n"
+            f" 1/A1   10GbE-SR   J9150D     {long_serial}\n"
+        )
+        self.answers[BULK_OPTIC] = self.answers[OPTIC] = DETAIL.replace("TEST-OPTIC", long_serial)
+        device = self.read()
+        port = next(p for p in device["ports"] if p["interface"] == "1/A1")
+        self.assertEqual(port["optic_error"], "")
+        self.assertEqual(port["optic"]["serial"], long_serial)
+
+    def test_inventory_failure_does_not_flag_empty_down_sfp_cage_and_classifies_hpe_dac(self):
+        self.answers[SUMMARY] = "Invalid input: transceiver"
+        self.answers[BULK_OPTIC] = "Invalid input"
+        status_table = "\n".join(
+            interface_status_table([("1", "desk", "Up"), ("1/A1", "unused", "Down")])
+        )
+        self.answers["show interfaces status"] = status_table.replace(
+            "Down  Auto  1000FDx  100/1000T", "Down  Auto  1000FDx  SFP+     "
+        )
+        self.answers[OPTIC] = "No transceivers found."
+        device = self.read()
+        port = next(p for p in device["ports"] if p["interface"] == "1/A1")
+        self.assertIsNone(port["optic"])
+        self.assertEqual(port["optic_error"], "")
+        self.assertEqual(
+            _medium(
+                "SFP+",
+                {"type": "SFP+DA3", "connector": "Copper Pigtail", "wavelength": "", "media": ""},
+            ),
+            "dac",
+        )

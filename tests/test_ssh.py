@@ -773,3 +773,23 @@ def test_residual_pager_outside_banner_keeps_pending_cr_for_next_chunk(tmp_path)
     prepare_session(session)
     assert session.send_show("show running-config") == "hostname lab\ninterface 24"
     assert ("write", " ") in connection.calls
+
+
+def test_prompt_inside_banner_exec_waits_for_remaining_config(tmp_path) -> None:
+    connection = FakeConnection(
+        {
+            "show running-config": [
+                'show running-config\r\nRunning configuration:\r\nhostname "edge-lab"\r\n'
+                "banner exec ^\r\nedge-lab#",
+                "",
+                "\r\n^\r\ninterface 24\r\nedge-lab#",
+            ]
+        }
+    )
+    session = make_session(tmp_path, connection, sleeper=lambda _: None)
+    session.connect()
+    prepare_session(session)
+    assert (
+        session.send_show("show running-config")
+        == 'Running configuration:\nhostname "edge-lab"\nbanner exec ^\nedge-lab#\n^\ninterface 24'
+    )

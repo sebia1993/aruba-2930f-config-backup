@@ -504,3 +504,16 @@ def test_running_config_hostname_ignores_unindented_banner_content() -> None:
         hostname_from_running_config('banner motd "hostname forged-device"\nhostname legitimate\n')
         == "legitimate"
     )
+    assert (
+        hostname_from_running_config(
+            "hostname legitimate\nbanner exec ^\nhostname forged-device\nInvalid input: harmless\n^\n"
+        )
+        == "legitimate"
+    )
+    assert (
+        validate_cli_response(
+            "show running-config",
+            "hostname legitimate\nbanner exec ^\n% Invalid input: harmless\n^\ninterface 1\n",
+        )
+        is None
+    )

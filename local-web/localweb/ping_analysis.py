@@ -583,6 +583,16 @@ def _history_management(jobs, action, body):
             )
             return store.policy()
         run = body.get("run")
+        if (
+            manager.run
+            and manager.run.key == run
+            and (
+                getattr(manager.run, "slots", None)
+                or getattr(manager.run, "state", "done")
+                not in {"done", "cancelled", "failed", "interrupted"}
+            )
+        ):
+            raise ValueError("종료된 실행만 삭제할 수 있습니다.")
         with store.connect() as db:
             _run(db, run)
             if not store.delete_completed(db, run):
@@ -922,7 +932,7 @@ def _path_export(db, run):
                 r.get("state"),
                 hop.get("ttl"),
                 hop.get("ip"),
-                hop.get("rttMs"),
+                hop.get("rttMs") if hop.get("rttMs") is not None else hop.get("rttEvidence"),
             ]
 
 

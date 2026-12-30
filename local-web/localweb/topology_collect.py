@@ -17,7 +17,7 @@ from aruba2930f_backup.validation import (
     validate_cli_response,
 )
 
-from .topology_lldp import parse_lldp_batch, parse_lldp_counts
+from .topology_lldp import _physical, parse_lldp_batch, parse_lldp_counts
 from .topology_optics import diagnostics, power_reading
 
 
@@ -119,9 +119,12 @@ def _local_device(output, ports):
                 values[field] = _text(match[2])
             continue
         columns = line.replace("|", " ").split()
-        if len(columns) < 3 or columns[0] not in ports:
+        if len(columns) < 3:
             continue
-        port, kind, identifier = columns[:3]
+        port = _physical(columns[0])
+        if port not in ports:
+            continue
+        kind, identifier = columns[1], columns[2]
         if kind.casefold() == "mac-address" and len(identifier) == 2:
             octets = columns[2:8]
             if len(octets) != 6 or not all(re.fullmatch("[0-9a-fA-F]{2}", v) for v in octets):
@@ -155,9 +158,11 @@ def _inventory(output, ports):
         if len(cells) in {4, 5} and all(set(cell) == {"-"} for cell in cells):
             columns = list(re.finditer("-+", line))
             continue
-        if not cells or cells[0] not in ports:
+        if not cells:
             continue
-        port = cells[0]
+        port = _physical(cells[0])
+        if port not in ports:
+            continue
         if port in result:
             result[port] = None
             continue
@@ -165,8 +170,15 @@ def _inventory(output, ports):
         if columns and all(
             not line[left.end() : right.start()].strip(" |") for left, right in pairwise(columns)
         ):
-            aligned = [line[col.start() : col.end()].strip() for col in columns]
-            if aligned[0] == port:
+            aligned = [
+                (
+                    line[col.start() :]
+                    if idx == len(columns) - 1
+                    else line[col.start() : col.end()]
+                ).strip()
+                for idx, col in enumerate(columns)
+            ]
+            if _physical(aligned[0]) == port:
                 cells = aligned
         result[port] = {
             key: ident
@@ -362,10 +374,12 @@ def _optic_targets(ports):
     }
 
 
-def _read_optic(session, port, summary, cancel):
+def _read_optic(session, port, summary, cancel, *, expected=True):
     try:
         output = session.read_topology("detail", cancel, port=port)
-        if re.search(r"(?im)^[ \t]*No transceiver found\b", output):
+        if re.search(r"(?im)^[ \t]*No transceivers? (?:were )?found\b", output):
+            if not expected:
+                return None, ""
             return None, "지빅 상세 조회 시 모듈이 감지되지 않았습니다."
         details = _detail(output, port)
     except CollectionFailure as exc:
@@ -381,7 +395,11 @@ def _medium(interface_type, optic):
     kind = optic["type"] if optic else ""
     connector = optic["connector"] if optic else ""
     for value in (kind, connector, interface_type):
-        if re.search(r"DAC|direct[- ]?attach|twinax|[0-9]G(?:BE)?-?CX4?", value, re.I):
+        if re.search(
+            r"DAC|direct[- ]?attach|twinax|copper\s+pigtail|sfp\+?da\d*|[0-9]G(?:BE)?-?CX4?",
+            value,
+            re.I,
+        ):
             return "dac"
         if re.search(r"RJ-?45|\bcopper\b|[0-9](?:G(?:BE)?)?(?:BASE)?-?TX?\b", value, re.I):
             return "copper"
@@ -565,7 +583,13 @@ def collect_switch(operations, target, credentials, cancel, *, on_progress=None)
                 progress(f"포트 {port} · 지빅 상세 개별 조회 중")
                 retries["optic"] += 1
                 # A duplicate inventory row cannot supply missing fields.
-                optic, optic_error = _read_optic(session, port, pending_optics[port] or {}, cancel)
+                optic, optic_error = _read_optic(
+                    session,
+                    port,
+                    pending_optics[port] or {},
+                    cancel,
+                    expected=bool(pending_optics[port]) or inventory is not None or link == "Up",
+                )
             if peers.get(port) is None:
                 progress(f"포트 {port} · LLDP 상세 개별 조회 중")
                 retries["lldp"] += 1

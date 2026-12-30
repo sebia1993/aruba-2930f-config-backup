@@ -932,3 +932,33 @@ class JobTests(unittest.TestCase):
         invalid = self.finished(self.jobs.submit("ports.refresh", {"targets": "192.0.2.5:2223 2"}))
         self.assertEqual(invalid["state"], "failed")
         self.assertEqual(self.jobs.workspace()["query"], view)
+
+    def test_claim_shutdown_rejects_when_active_without_stopping_long_ping(self):
+        with (
+            patch.object(self.jobs.long_ping, "stop") as stop_long,
+            self.jobs.lock,
+        ):
+            self.jobs.active = "active-job"
+            try:
+                with self.assertRaises(Busy):
+                    self.jobs.claim_shutdown()
+            finally:
+                self.jobs.active = None
+        stop_long.assert_not_called()
+
+    def test_event_ping_trace_redacts_route_details_after_body_clear(self):
+        payload = {"state": "reached", "hops": [{"ttl": 1, "ip": "192.0.2.1", "rttMs": 1.0}]}
+        with patch.object(self.jobs.operations, "dispatch", return_value=payload):
+            job = self.jobs.submit("ping.trace", {"purpose": "event", "plan": {}})
+            done = self.finished(job)
+        self.assertEqual(done["state"], "done")
+        self.assertEqual(done["result"], {"state": "reached"})
+
+    def test_start_worker_rolls_back_active_slot_when_thread_start_fails(self):
+        with (
+            patch("localweb.jobs.Thread.start", side_effect=RuntimeError("thread limit")),
+            self.assertRaises(RuntimeError),
+        ):
+            self.jobs.submit("session.close", {})
+        self.assertIsNone(self.jobs.active)
+        self.assertIsNone(self.jobs.cancel_event)

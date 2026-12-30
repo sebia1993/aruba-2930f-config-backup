@@ -302,9 +302,10 @@ class ParamikoHostKeyProbe:
     def probe(self, target: DeviceTarget, *, timeout: float = 15.0) -> HostKeyObservation:
         # Prefer stronger algorithms on every new host-key probe, including a
         # switch that previously required legacy compatibility in this session.
-        session_legacy_ssh.revoke(target)
+        # Clear an existing allowance only after a strict probe succeeds so
+        # concurrent workers targeting the same endpoint cannot race.
         try:
-            return self._probe_once(
+            observation = self._probe_once(
                 target,
                 timeout=timeout,
                 disabled_algorithms=disabled_sha1_rsa_algorithms(),
@@ -319,6 +320,9 @@ class ParamikoHostKeyProbe:
                 or not _is_legacy_host_key_mismatch(reason)
             ):
                 raise
+        else:
+            session_legacy_ssh.revoke(target)
+            return observation
 
         observation = self._probe_once(
             target,
@@ -370,9 +374,11 @@ class ParamikoHostKeyProbe:
             raise CollectionFailure(code, message, transient=transient) from exc
         finally:
             if transport is not None:
-                transport.close()
+                with suppress(Exception):
+                    transport.close()
             if connection is not None:
-                connection.close()
+                with suppress(Exception):
+                    connection.close()
 
 
 def _is_legacy_host_key_mismatch(exc: BaseException) -> bool:

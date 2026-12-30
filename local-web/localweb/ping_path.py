@@ -17,8 +17,9 @@ from .ping_tools import PingPlan, unicast_ipv4, verify_source
 
 MAX_HOPS = 12
 HOP = re.compile(r"^\s*(\d{1,2})\s+(.*?)\s*$")
+TIMEOUT_HOP = re.compile(r"\*(?:\s+request\s+timed\s+out\.?)?", re.I)
 PROBE = re.compile(
-    r"(\d{1,3}(?:\.\d{1,3}){3})\s+(\d+(?:\.\d+)?)\s*(ms|msec|us|usec|µs|μs|s|sec)", re.I
+    r"(\d{1,3}(?:\.\d{1,3}){3})\s+(<\s*)?(\d+(?:\.\d+)?)\s*(ms|msec|us|usec|µs|μs|s|sec)", re.I
 )
 PURPOSES = {"baseline", "incident", "recovered", "event"}
 
@@ -35,7 +36,7 @@ def parse_hops(output, destination):
         ttl = int(match[1])
         if ttl != len(hops) + 1 or ttl > MAX_HOPS:
             return [], "unknown"
-        if match[2] == "*":
+        if TIMEOUT_HOP.fullmatch(match[2]):
             hops.append({"ttl": ttl, "ip": None, "rttMs": None})
             continue
         probe = PROBE.fullmatch(match[2])
@@ -45,9 +46,15 @@ def parse_hops(output, destination):
             address = unicast_ipv4(probe[1])
         except ValueError:
             return [], "unknown"
-        unit = probe[3].casefold()
-        factor = 1000 if unit in {"s", "sec"} else 1 if unit in {"ms", "msec"} else 0.001
-        hops.append({"ttl": ttl, "ip": address, "rttMs": round(float(probe[2]) * factor, 6)})
+        unit = probe[4].casefold()
+        if probe[2]:
+            # Preserve bound notation; never substitute a fabricated numeric RTT.
+            hops.append(
+                {"ttl": ttl, "ip": address, "rttMs": None, "rttEvidence": f"<{probe[3]} {unit}"}
+            )
+        else:
+            factor = 1000 if unit in {"s", "sec"} else 1 if unit in {"ms", "msec"} else 0.001
+            hops.append({"ttl": ttl, "ip": address, "rttMs": round(float(probe[3]) * factor, 6)})
     if any(h["ip"] == destination for h in hops[:-1]):
         return [], "unknown"
     if hops and hops[-1]["ip"] == destination:

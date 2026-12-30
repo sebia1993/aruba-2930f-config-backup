@@ -1,6 +1,7 @@
 """Local HTTP entry point for the Aruba 2930F Windows browser application."""
 
 import argparse
+import errno
 import json
 import mimetypes
 import msvcrt
@@ -646,12 +647,18 @@ class Handler(BaseHTTPRequestHandler):
 
 class LocalServer(ThreadingHTTPServer):
     is_lan = False
+    allow_reuse_address = False
     # Chrome loads the dashboard scripts, styles and embedded viewer concurrently.
     request_queue_size = 64
 
     daemon_threads = True
     browser_close_grace = 5.0
     browser_attach_grace = 20.0
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, *args, **kwargs):
         self._browser_lock = threading.Lock()
@@ -823,7 +830,10 @@ def start(directory, port, no_browser, *, startup_ready=None):
         try:
             server = LocalServer(("127.0.0.1", port), Handler)
         except OSError as exc:
-            if exc.winerror != 10048 or not port:
+            in_use = (
+                getattr(exc, "winerror", None) in (10048, 10013) or exc.errno == errno.EADDRINUSE
+            )
+            if not in_use or not port:
                 raise
             server = LocalServer(("127.0.0.1", 0), Handler)
         with server:

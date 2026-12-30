@@ -1,5 +1,13 @@
 # 개발 기록
 
+## 2026-12-30 18:01 KST · 감사 우선순위 결함 일괄 수정 (개발 브랜치)
+
+- web-v1.41.1 `79875e7` 기준으로 우선순위가 높은 결함(높음 9건 전체 및 주요 중간 결함)을 수정하고 회귀 테스트를 추가했다. 배포 버전과 정식 릴리스는 변경하지 않았다.
+- **Windows 실행·패키징·CI:** `Enable-LAN-Firewall.ps1`에서 설치형 런처의 따옴표 인자(`"-B" "-X" "utf8"`)를 허용하고, `LocalServer`/`LanListener`에 `allow_reuse_address = False` 및 `SO_EXCLUSIVEADDRUSE`를 적용했다. `windows-installer.iss`의 `VersionGate`에 `install-manifest.json` 검증을, `AcquireDataLock`/`InitializeUninstall`에 재분석 지점 검사를 추가했다. `download-launcher.cs`의 `--uninstall` 정리 대기와 `download-setup-*.log` 지연 생성, `ci.yml`의 `main` 중도 취소 방지를 반영했다.
+- **SSH·포트 제어·작업 큐·UI:** `ParamikoHostKeyProbe.probe()`의 전역 `session_legacy_ssh.revoke()` 동시성 경쟁을 해소하고, `banner exec` 경계 처리와 `PortControlSSHSession._exchange()` 명령 에코 검증을 양쪽 SSH 코어에 반영했다. `Jobs.claim_shutdown()`의 활성 작업 우선 검사, `ping.trace` 이벤트 결과 정리(`body.clear()` 이전 캡처), `_start_worker()` 롤백, `controls.py` 사후 `ControlOutcomeUnknown` 추적, 프런트엔드 취소·오류 노출·`control.apply` 정리·`ports.refresh` 복구·`browser-presence.js` 재연결을 수정했다.
+- **Ping·네트워크 구성도:** 장시간 Ping의 WAL `prune()` 커밋 순서와 `maxMb` 정리, `_storage_failed()`의 활성 슬롯/잠금 소유권 보호, `show ip`의 `Disabled`/`DHCP/Bootp` 무주소 `Proxy ARP` 열, traceroute의 `<1 ms`/`* Request Timed Out`, Ping 부동소수점 RTT·unreachable 요약·엑셀 제어문자 제거 및 `export_book()` 정리·`web-history.sqlite` WAL을 반영했다. 구성도는 `-Trk<N>` 로컬/개별 LLDP, 여러 줄 `System Descr`, `OOBM` 무시, 4열 지빅 시리얼 절단 방지, 빈 Down 슬롯 및 HPE `SFP+DA*` DAC 분류, 그래프 자가 루프/실패 스위치 충돌 검사를 보완했다.
+- **Linux 자동 검증 결과 (Python 3.14.10):** `tools/check_version.py`, `tools/check_no_secrets.py`, `ruff check .`, `ruff format --check .`(294개), `mypy src shared/src`(39개), `node --check static/*.js`, `node --test tests/*.cjs`(37/37 통과), 데스크톱 `pytest --cov`(1,304 통과, Linux PowerShell 1건 건너뜀, 분기 커버리지 87.81%), 로컬 웹 `unittest`(538건 중 기존 Windows 전용 오류 6건·건너뜀 3건 제외 529건 통과). Windows CI(C#·Inno Setup·브라우저·표준 사용자 설치 16단계)는 기능 PR에서 검증하며, 실제 Windows 11 PC와 실장비 검증은 별도 현장 확인 범위다.
+
 ## 2026-12-30 16:26 KST · 로컬 웹 v1.41.1 광링크 및 지빅 자산 13건 수정
 
 - web-v1.41.0 `ca2604130ad8a9e6677ece6f5928f4d9979f3fa7`의 점검 결과를 [작업지시서와 항목별 회귀 기록](docs/superpowers/plans/2026-12-30-2930f-optic-stability.md)에 연결했다. 송수신 우선순위·LLDP 충돌·실패 구간·자산 중복 등 13건에 대한 모의 시험을 추가했다.

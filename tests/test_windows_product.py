@@ -143,3 +143,15 @@ def test_installed_page_title_matches_configured_window_identity(tmp_path: Path)
         "<html><title>Independent &lt;Tool&gt; &amp; Test</title>"
         "<body>existing content</body></html>"
     )
+
+
+def test_installer_and_ci_safety_guards() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    iss = (repo / "tools/windows-installer.iss").read_text(encoding="utf-8")
+    assert "install-manifest.json" in iss
+    assert "HasReparseAncestor(Directory + '\\instance.lock')" in iss
+    init_uninstall = iss.split("function InitializeUninstall", 1)[1]
+    assert "HasReparseAncestor(ProgramRoot)" in init_uninstall
+    assert "ProgramTreeHasLink(ProgramRoot)" in init_uninstall
+    ci = (repo / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}" in ci

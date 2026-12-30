@@ -28,7 +28,7 @@ if (typeof window === 'undefined') {
     const port = event.ports[0];
     function leave() {
       if (clients.delete(port) && !clients.size) {
-        connection.abort();
+        connection?.abort();
         connection = null;
       }
       port.close();
@@ -39,8 +39,11 @@ if (typeof window === 'undefined') {
       } else if (typeof data?.token === 'string' && !clients.has(port)) {
         clients.add(port);
         if (!connection) {
-          connection = new AbortController();
-          holdPresence(data.token, connection.signal);
+          const controller = new AbortController();
+          connection = controller;
+          holdPresence(data.token, controller.signal).finally(() => {
+            if (connection === controller) connection = null;
+          });
         }
       }
     };

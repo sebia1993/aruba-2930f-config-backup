@@ -74,7 +74,7 @@ class PortControlSSHSession(NetmikoSSHSession):
                     ErrorCode.PROMPT_PARSE_FAILED, "관리자 EXEC 프롬프트를 확인하지 못했습니다."
                 )
             config_prompt = f"{prompt[:-1]}(config)#"
-            self._exchange("configure terminal", config_prompt)
+            self._exchange("configure terminal", config_prompt, echo_prompt=prompt)
         except Exception as exc:
             failure = _mapped_failure(exc, during="command")
             self.close()
@@ -84,7 +84,7 @@ class PortControlSSHSession(NetmikoSSHSession):
             ) from exc
         try:
             self._exchange(command, config_prompt, check_rejection_before_prompt=True)
-            self._exchange("end", prompt)
+            self._exchange("end", prompt, echo_prompt=config_prompt)
             self._prompt = prompt
         except Exception as exc:
             failure = _mapped_failure(exc, during="command")
@@ -124,7 +124,12 @@ class PortControlSSHSession(NetmikoSSHSession):
         return self._require_cached_prompt()
 
     def _exchange(
-        self, command: str, expected_prompt: str, *, check_rejection_before_prompt: bool = False
+        self,
+        command: str,
+        expected_prompt: str,
+        *,
+        echo_prompt: str | None = None,
+        check_rejection_before_prompt: bool = False,
     ) -> str:
         """Private primitive; public methods generate every command internally."""
 
@@ -135,8 +140,10 @@ class PortControlSSHSession(NetmikoSSHSession):
         raw = self._read_until_prompt(
             expected_prompt,
             cancel_event=None,
+            command=command,
+            echo_prompt=echo_prompt,
             check_rejection_for=command if check_rejection_before_prompt else None,
         )
-        output = _strip_command_and_prompt(raw, command, expected_prompt)
+        output = _strip_command_and_prompt(raw, command, expected_prompt, echo_prompt=echo_prompt)
         validate_cli_response(command, output)
         return output

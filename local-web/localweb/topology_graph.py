@@ -238,6 +238,11 @@ class _Inventory:
         if len(names) > 1:
             return None, _IdentityConflict.PORT_ID
         if not names:
+            if peer == source[0] and _key(reported, port=True) in {
+                _key(source[1], port=True),
+                _key(self.ports[source].get("port_id", ""), port=True),
+            }:
+                return None, _IdentityConflict.SELF
             reason = node["error"] or note or "상대 포트 ID를 물리 포트와 대조할 수 없습니다."
             if node["error"] and neighbor.get("system_name"):
                 reason = f"LLDP 이웃 {neighbor['system_name']} · {reason}"
@@ -295,6 +300,8 @@ def _edges(index, claims):
             inbound[claim.target[0], claim.external_port_key].append(source)
         elif claim.matched:
             inbound[claim.target].append(source)
+        elif index.nodes[claim.target[0]]["error"]:
+            inbound[claim.target[0], "unmatched", _key(claim.target[1], port=True)].append(source)
 
     disputes = {}
     for target, sources in inbound.items():

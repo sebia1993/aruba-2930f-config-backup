@@ -129,14 +129,17 @@ async function poll(id,resuming=false,responseKey=null) {
   let cursor = 0;
   for (;;) {
     let job;
-    try { job = await api('/api/jobs/' + encodeURIComponent(id) + '?after=' + cursor,undefined,headers); failures = 0; }
+    try { job = await api('/api/jobs/' + encodeURIComponent(id) + '?after=' + cursor,undefined,headers,15000); failures = 0; }
     catch (e) {
       if (++failures >= 3) throw new Error(e.message + ' 작업 상태를 확인할 수 없습니다. 잠시 후 다시 연결하세요.');
       await delay(850);
       continue;
     }
     if (job.state === 'done') return {action:job.action, result:job.result || {}, cancelled:false};
-    if (job.state === 'cancelled') return {action:job.action, result:job.result || {}, cancelled:true};
+    if (job.state === 'cancelled') {
+      if (job.error && !job.result) throw new Error(job.error);
+      return {action:job.action, result:job.result || {}, cancelled:true};
+    }
     if (job.state === 'failed') throw new Error(job.error || '작업이 실패했습니다.');
     if (!['running','queued'].includes(job.state)) throw new Error('작업 상태를 읽을 수 없습니다.');
     if (resuming && job.action==='ports.query' && job.progress?.targets?.length) {
@@ -159,7 +162,7 @@ async function poll(id,resuming=false,responseKey=null) {
     await delay(450);
   }
 }
-async function run(action, body, receive, retryKeys=null) {
+async function run(action, body, receive, retryKeys=null, controlTargets=null) {
   const manual=action==='cable.test' || action==='control.quick-execute';
   if (!ui.token || (ui.busy && (!manual || manualInputBlocked()))) return;
   if (manual && ui.busy) return window.manualQueue.submitBackground(action,body);
@@ -168,12 +171,13 @@ async function run(action, body, receive, retryKeys=null) {
   $('stopJob').disabled = false;
   sync();
   const quick = action === 'control.quick-execute' ? body : null;
+  const activeControlTargets = quick ? quick.targets : action === 'control.apply' ? controlTargets : null;
   const requestId = manual ? body.requestId : null;
   const responseKey = action==='cable.test' ? body.responseKey : null;
   setJobProgress({});
   notify(manual ? (operationNames[body.operation] || jobNames[action])+' 접수 중…' : jobNames[action]+' 진행 중…');
   try {
-    const submitted = manual ? await window.manualQueue.submit(action,body) : await api('/api/jobs',{action,body});
+    const submitted = manual ? await window.manualQueue.submit(action,body) : await api('/api/jobs',{action,body},undefined,15000);
     if (manual && (submitted.recovered || submitted.state==='queued' || submitted.id!==requestId || submitted.wasQueued)) {
       window.manualQueue.announce(submitted);
       return {background:true,submitted};
@@ -188,6 +192,8 @@ async function run(action, body, receive, retryKeys=null) {
     if (action==='ports.query' && !Array.isArray(result.rows)) {
       await window.portTools.recoverQuery();
       setQueryWorkspace(false);
+    } else if (action==='ports.refresh' && !Array.isArray(result.rows)) {
+      await window.portTools.recoverQuery(true);
     } else if (receive) receive(result, cancelled);
     if (action === 'topology.query') {
       window.topologyTools.finish(result, cancelled);
@@ -229,6 +235,8 @@ async function run(action, body, receive, retryKeys=null) {
     if (action==='ports.query') {
       await window.portTools.recoverQuery();
       setQueryWorkspace(false);
+    } else if (action==='ports.refresh') {
+      await window.portTools.recoverQuery(true);
     }
     if (manual && error.conflicts?.length) {
       window.manualQueue.showConflict(error);
@@ -238,9 +246,11 @@ async function run(action, body, receive, retryKeys=null) {
       notify(error.message,true);
       return {background:true};
     }
-    if (quick) window.controlTools.finishProgress();
-    if (quick && ui.jobId) {
-      markControlRowsUsed(quick.targets);
+    if (action === 'control.quick-execute' || action === 'control.apply') {
+      window.controlTools.finishProgress();
+    }
+    if (activeControlTargets && ui.jobId) {
+      markControlRowsUsed(activeControlTargets);
       notify(error.message + ' 선택한 포트의 현재 상태를 다시 조회하세요.',true);
     } else notify(error.message, true);
   } finally {
@@ -1107,7 +1117,7 @@ function renderPlan(plan, inspected=ui.inspectedRow) {
       showControlResults(r,title);
       receiveControlObservations(r);
       if (r.nextPlan && continuePlan) renderPlan(r.nextPlan,inspected);
-    });
+    },null,plan.targets);
   },'danger');
   execute.disabled = true;
   input.oninput = () => { execute.disabled = !plan.confirmationText || input.value !== plan.confirmationText; };
@@ -1262,6 +1272,7 @@ async function start() {
         notify(error.message,true);
       } finally {
         window.portTools?.endResumedQuery();
+        window.controlTools?.finishProgress?.();
         setJobProgress(null);
         ui.busy = false; ui.manualForeground = false; ui.jobId = null;
         const latest = await api('/api/bootstrap'); ui.session = latest.session || {active:false};

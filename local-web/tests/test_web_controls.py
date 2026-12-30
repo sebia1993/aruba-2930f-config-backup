@@ -714,3 +714,31 @@ class WebControlTests(unittest.TestCase):
         self.assertEqual(result["snapshot"]["watts"], 8.0)
         self.assertNotIn("planId", result)
         self.service.apply.assert_not_called()
+
+    def test_single_port_post_mutation_failure_marks_unverified_but_pre_mutation_does_not(self):
+        from localweb.controls import ControlOutcomeUnknown
+
+        from aruba2930f_backup.models import CollectionFailure, ErrorCode
+        from aruba2930f_backup.port_control import PreMutationRejected
+
+        # Pre-mutation rejection must not falsely mark the port as unverified.
+        plan = self.preview(ports=("1",), operation="disable", scope="single")
+        self.service.apply.side_effect = PreMutationRejected(ErrorCode.COMMAND_REJECTED, "blocked")
+        with self.assertRaises(PreMutationRejected):
+            self.controls.dispatch(
+                "control.apply",
+                {"planId": plan["planId"], "confirmation": plan["confirmationText"]},
+                self.cancel,
+            )
+        self.assertEqual(self.state.unverified_controls, set())
+
+        # Post-mutation transport failure must mark the port unverified and raise ControlOutcomeUnknown.
+        plan2 = self.preview(ports=("1",), operation="disable", scope="single")
+        self.service.apply.side_effect = CollectionFailure(ErrorCode.COMMAND_TIMEOUT, "lost")
+        with self.assertRaises(ControlOutcomeUnknown):
+            self.controls.dispatch(
+                "control.apply",
+                {"planId": plan2["planId"], "confirmation": plan2["confirmationText"]},
+                self.cancel,
+            )
+        self.assertIn((self.target, "1"), self.state.unverified_controls)

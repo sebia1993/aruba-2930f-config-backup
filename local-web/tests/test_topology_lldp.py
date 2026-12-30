@@ -134,3 +134,30 @@ class BulkCountTests(unittest.TestCase):
         ):
             with self.subTest(output=bad):
                 self.assertIsNone(parse_lldp_counts(bad, PORTS))
+
+    def test_oobm_management_port_is_ignored_in_counts_and_batch_detail(self):
+        summary = (
+            TABLE
+            + " 2/48-Trk1 | 02 00 00 00 00 90         1      1         edge\n"
+            + " OOBM      | 02 00 00 00 00 99         mgmt   OOBM      mgmt-sw\n"
+        )
+        self.assertEqual(parse_lldp_counts(summary, PORTS), {"1": 0, "2": 0, "1/A1": 0, "2/48": 1})
+        oobm_block = SWITCH.replace("2/48", "OOBM").replace("000090", "000099")
+        batch = parse_lldp_batch(HEADER + oobm_block + SWITCH, PORTS)
+        self.assertEqual(list(batch), ["2/48"])
+        self.assertEqual(len(batch["2/48"]), 1)
+
+    def test_multiline_system_descr_without_colons_or_with_urls_parses_in_batch(self):
+        cisco_switch = SWITCH.replace(
+            " SysName : edge\n",
+            " SysName : cisco-core\n"
+            " System Descr : Cisco IOS Software, C2960X Software\n"
+            "                Technical Support: http://www.cisco.com/techsupport\n"
+            "                Copyright (c) 1986-2023 by Cisco Systems, Inc.\n"
+            "                Compiled Mon 15-May-23 12:00\n",
+        )
+        batch = parse_lldp_batch(HEADER + cisco_switch, PORTS)
+        self.assertIsNotNone(batch)
+        self.assertEqual(len(batch["2/48"]), 1)
+        self.assertIn("Cisco Systems", batch["2/48"][0].system_description)
+        self.assertIn("http://www.cisco.com/techsupport", batch["2/48"][0].system_description)

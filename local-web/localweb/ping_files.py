@@ -10,7 +10,6 @@ from dataclasses import asdict
 from io import BytesIO
 from pathlib import Path
 
-from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 
 from aruba2930f_backup.poe_targets import MAX_PROFILE_BYTES, load_target_profile
@@ -161,10 +160,13 @@ def profile_request(jobs, action, data):
 
 
 def _append(sheet, values):
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
     cells = []
     for value in values:
         if isinstance(value, str):
-            cell = WriteOnlyCell(sheet, value=value)
+            clean = ILLEGAL_CHARACTERS_RE.sub("", value)
+            cell = WriteOnlyCell(sheet, value=clean)
             cell.data_type = "s"
             cells.append(cell)
         else:
@@ -230,6 +232,8 @@ def _general_summary(row):
 
 
 def general_excel(jobs, key, data):
+    from .excel import export_book
+
     if set(data) != {"indices"} or not isinstance(data["indices"], list):
         raise ValueError("내보낼 조합을 선택하세요.")
     indices = data["indices"]
@@ -251,40 +255,40 @@ def general_excel(jobs, key, data):
     chosen = [row for row in rows if row["index"] in want]
     if len(chosen) != len(want) or {row["index"] for row in chosen} != want:
         raise ValueError("요청한 조합이 없습니다.")
-    book = Workbook(write_only=True)
-    if inventory := result.get("inventoryRows"):
-        separate = result.get("inventoryRoleSessions", False)
-        summaries = {}
+    with export_book() as book:
+        if inventory := result.get("inventoryRows"):
+            separate = result.get("inventoryRoleSessions", False)
+            summaries = {}
+            for row in chosen:
+                result_key = row["inventory_roles"][0] if separate else row["destination_ip"]
+                summaries[row["ip"], result_key] = _general_summary(row)
+            if len(chosen) < result["total"] or result.get("parentRunId"):
+                included_devices = {r["ip"] for r in chosen}
+                inventory = [row for row in inventory if row["swIp"] in included_devices]
+            append_inventory_sheet(
+                book, inventory, result["inventoryRoles"], summaries, role_sessions=separate
+            )
+        summary = book.create_sheet("요약")
+        for pair in [
+            ("작업 ID", key),
+            ("상태", job["state"]),
+            ("시작 (UTC)", job["started"]),
+            ("종료 (UTC)", job["finished"]),
+            ("선택 조합", len(chosen)),
+            ("전체 조합", result["total"]),
+        ]:
+            _append(summary, pair)
+        for name, value in result.get("options", {}).items():
+            _append(summary, [name, value])
+        _append(summary, ["목적지", "상태", "선택 범위 조합 수"])
+        for (ip, status), count in sorted(
+            Counter((r["destination_ip"], r["status"]) for r in chosen).items()
+        ):
+            _append(summary, [ip, status, count])
+        detail = book.create_sheet("상세 결과")
+        _append(detail, COLUMNS.values())
         for row in chosen:
-            result_key = row["inventory_roles"][0] if separate else row["destination_ip"]
-            summaries[row["ip"], result_key] = _general_summary(row)
-        if len(chosen) < result["total"] or result.get("parentRunId"):
-            included_devices = {r["ip"] for r in chosen}
-            inventory = [row for row in inventory if row["swIp"] in included_devices]
-        append_inventory_sheet(
-            book, inventory, result["inventoryRoles"], summaries, role_sessions=separate
-        )
-    summary = book.create_sheet("요약")
-    for pair in [
-        ("작업 ID", key),
-        ("상태", job["state"]),
-        ("시작 (UTC)", job["started"]),
-        ("종료 (UTC)", job["finished"]),
-        ("선택 조합", len(chosen)),
-        ("전체 조합", result["total"]),
-    ]:
-        _append(summary, pair)
-    for name, value in result.get("options", {}).items():
-        _append(summary, [name, value])
-    _append(summary, ["목적지", "상태", "선택 범위 조합 수"])
-    for (ip, status), count in sorted(
-        Counter((r["destination_ip"], r["status"]) for r in chosen).items()
-    ):
-        _append(summary, [ip, status, count])
-    detail = book.create_sheet("상세 결과")
-    _append(detail, COLUMNS.values())
-    for row in chosen:
-        _append(detail, [row.get(field) for field in COLUMNS])
-    buffer = BytesIO()
-    book.save(buffer)
-    return buffer.getvalue()
+            _append(detail, [row.get(field) for field in COLUMNS])
+        buffer = BytesIO()
+        book.save(buffer)
+        return buffer.getvalue()

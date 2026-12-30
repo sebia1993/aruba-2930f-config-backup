@@ -105,3 +105,25 @@ def test_successful_modern_probe_reverts_stale_legacy_marker(monkeypatch) -> Non
     ParamikoHostKeyProbe().probe(TARGET, timeout=3.0)
     assert calls == [{"keys": ["ssh-rsa"], "pubkeys": ["ssh-rsa"]}]
     assert not session_legacy_ssh.allowed(TARGET)
+
+
+def test_concurrent_probe_does_not_revoke_active_legacy_allowance_before_strict_success(
+    monkeypatch,
+) -> None:
+    observed_during_strict: list[bool] = []
+    calls, _ = make_fake_transport(
+        monkeypatch, fail_with="Incompatible ssh peer (no acceptable host key)"
+    )
+    original = ParamikoHostKeyProbe._probe_once
+
+    def spy_probe(target, *, timeout, disabled_algorithms):
+        if "keys" in disabled_algorithms:
+            observed_during_strict.append(session_legacy_ssh.allowed(target))
+        return original(target, timeout=timeout, disabled_algorithms=disabled_algorithms)
+
+    monkeypatch.setattr(ParamikoHostKeyProbe, "_probe_once", staticmethod(spy_probe))
+    session_legacy_ssh.allow(TARGET)
+    ParamikoHostKeyProbe().probe(TARGET, timeout=3.0)
+    assert observed_during_strict == [True]
+    assert len(calls) == 2
+    assert session_legacy_ssh.allowed(TARGET)

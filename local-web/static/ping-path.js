@@ -14,7 +14,7 @@
       const baseline = new Map(row.baselineHops.map(h => [h.ttl, h]));
       details.append(elem('p', row.baselineAt ? '비교 기준 '+row.baselineAt+' · 주소 변동 홉 '+(row.changedTtls.join(', ') || '관측 없음') : '같은 Source로 확인한 비교 기준 없음'));
       if (row.failedAt) details.append(elem('p', '최초 실패 관측 '+row.failedAt+' · 진단 시작 시차 '+row.delaySeconds+'초 · '+(row.recoveredBeforeTrace?'복구 후 관측':'진단 전 복구 관측 없음')));
-      details.append(simpleTable([['홉','ttl'],['응답 주소', h=>h.ip || '무응답'],['RTT (ms)',h=>h.rttMs ?? '—'],['기준 주소', h=>baseline.get(h.ttl)?.ip || '—']], row.hops));
+      details.append(simpleTable([['홉','ttl'],['응답 주소', h=>h.ip || '무응답'],['RTT (ms)',h=>h.rttMs ?? h.rttEvidence ?? '—'],['기준 주소', h=>baseline.get(h.ttl)?.ip || '—']], row.hops));
       results.append(details);
     }
   }

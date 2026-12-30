@@ -502,3 +502,41 @@ class PingFileTests(unittest.TestCase):
             self.assertIsNone(
                 old.execute("SELECT 1 FROM sqlite_master WHERE name='ping_routes'").fetchone()
             )
+
+    def test_parse_hops_accepts_submillisecond_bounds_and_request_timed_out(self):
+        output = (
+            "traceroute to 198.51.100.8\n"
+            " 1 192.0.2.1 <1 ms\n"
+            " 2 * Request Timed Out\n"
+            " 3 198.51.100.8 2 ms\n"
+        )
+        hops, state = parse_hops(output, "198.51.100.8")
+        self.assertEqual(state, "reached")
+        self.assertEqual(
+            hops,
+            [
+                {"ttl": 1, "ip": "192.0.2.1", "rttMs": None, "rttEvidence": "<1 ms"},
+                {"ttl": 2, "ip": None, "rttMs": None},
+                {"ttl": 3, "ip": "198.51.100.8", "rttMs": 2.0},
+            ],
+        )
+
+    def test_general_excel_strips_illegal_xml_control_characters(self):
+        row = {
+            "index": 0,
+            "destination_ip": "198.51.100.8",
+            "destination_label": "SW\x0bLabel",
+            "status": "normal",
+            "rtt_avg_ms": 1.5,
+            "ssh_port": 22,
+        }
+        job = {
+            "state": "done",
+            "started": "UTC",
+            "finished": "UTC",
+            "result": {"total": 1, "completed": 1, "rows": [row], "options": {}},
+        }
+        self.jobs.ping_status = lambda key: job
+        report = load_workbook(BytesIO(general_excel(self.jobs, "0" * 32, {"indices": [0]})))
+        self.addCleanup(report.close)
+        self.assertEqual(report["상세 결과"]["F2"].value, "SWLabel")

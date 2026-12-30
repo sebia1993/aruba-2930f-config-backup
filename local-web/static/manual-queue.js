@@ -76,25 +76,34 @@
     $('manualQueueCount').textContent='대기 '+waiting+' · 실행 '+running;
     panel.hidden=!outstanding && !items.some(item=>item.wasQueued) && notice.hidden;
   }
+  let resultSeq=0;
   async function showResult(item) {
+    const seq=++resultSeq;
     try {
       const key=keys.get(item.id);
       const headers=key ? {'X-Cable-Response-Key':key} : undefined;
       const job=await api('/api/jobs/'+encodeURIComponent(item.id),undefined,headers);
+      if (seq!==resultSeq) return;
       const result=job.result || {};
       const children=[elem('pre',targetText(item.targets),'queue-targets'),elem('p',labels[item.state] || item.state)];
       if (job.error || result.message || item.message) children.push(elem('p',job.error || result.message || item.message));
       if (item.action==='cable.test') {
         for (const reading of result.rows || []) children.push(window.cableTools.readingCard(reading,!key));
       } else {
-        const reports=[...(result.results || []),...(result.blocked || []),...(result.skipped || [])];
+        const reports=[
+          ...(result.results || []),
+          ...(result.blocked || []).map(r=>({status:'사전 차단',...r})),
+          ...(result.skipped || []).map(r=>({status:'건너뜀',...r})),
+        ];
         if (reports.length) children.push(simpleTable([['IP','ip'],['SSH 포트','sshPort'],['포트','port'],
           ['상태',r=>stateNames[r.status] || r.status || ''],['결과',r=>r.detail || r.message || '',true]],reports));
         const readings=result.powerRefresh?.readings || [];
         if (readings.length) children.push(simpleTable([['IP','ip'],['포트','port'],['자동 재조회 전력',r=>isMeasuredReading(r)?wattsText(r.watts):'미측정']],readings));
       }
       openDialog(title(item)+' 결과',children);
-    } catch (error) { message(error.message); }
+    } catch (error) {
+      if (seq===resultSeq) message(error.message);
+    }
   }
   // Apply the current server snapshot, never an old reservation's observations.
   async function repair() {
