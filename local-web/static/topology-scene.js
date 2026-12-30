@@ -271,7 +271,7 @@ export function createScene(container, callbacks) {
       byKind.get(kind).push(point);
       const count = layout.children.get(id)?.size;
       const detail = error ? '조회 실패' : count ? (expanded.has(id)?'− ':'＋ ')+count : '';
-      const tag = label(id,node.name || node.ip || '이름 미확인',detail,callbacks.onNode);
+      const tag = label(id,callbacks.nodeName?.(id) || node.name || node.ip || '이름 미확인',detail,callbacks.onNode);
       tag.dataset.nodeId = id;
       if (kind==='switch') tag.dataset.switch = '';
       if (error) tag.dataset.error = '';
@@ -318,6 +318,13 @@ export function createScene(container, callbacks) {
           item.classList.add('topo-flagged');
           item.dataset.findingLevel = level;
         }
+      }
+      if (callbacks.isFalling?.(id)) {
+        const trend = document.createElement('small');
+        trend.className = 'topo-falling';
+        trend.textContent = '↘ 수신 저하';
+        tag.append(trend);
+        tag.title += ' · 수신 저하';
       }
       tag.setAttribute('aria-label',tag.title);
       if (target.kind !== 'switch') tag.classList.add('short');

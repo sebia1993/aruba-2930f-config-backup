@@ -204,13 +204,12 @@ def findings(a, b=None, state="", reason=""):
     """Keep historical and per-port evidence independent of LLDP confidence."""
     first = a["optic"] or {}
     result = list(_port_findings("a", first))
-    if b is None:
-        return result
-    second = b["optic"] or {}
-    result.extend(_port_findings("b", second))
+    if b is not None:
+        result.extend(_port_findings("b", b["optic"] or {}))
     if state == "conflict":
         result.append(_finding("lldp", reason))
-    if state == "both":
+    if b is not None and state == "both":
+        second = b["optic"] or {}
         left, right = _mbps(a), _mbps(b)
         if left and right and left != right:
             result.append(_finding("speed", f"양쪽 속도 차이 · {a['speed']} / {b['speed']}"))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from enum import Enum
 from ipaddress import ip_address
 
 from .topology_optics import findings, hpe_spec
@@ -137,6 +138,14 @@ class _Claim:
     external_port_key: str = ""
 
 
+class _IdentityConflict(Enum):
+    CHASSIS = "조회 장비 간 섀시 ID 중복"
+    ADDRESSES = "LLDP 관리 주소가 여러 조회 장비와 일치합니다."
+    MISMATCH = "LLDP 섀시 ID와 관리 주소 불일치"
+    PORT_ID = "상대 장비의 LLDP 포트 ID 중복"
+    SELF = "LLDP가 동일한 장비의 같은 포트를 가리킵니다."
+
+
 class _Inventory:
     def __init__(self, devices):
         self.nodes = {}
@@ -154,6 +163,7 @@ class _Inventory:
                 "kind": "switch",
                 "model": device.get("model", ""),
                 "chassis_id": chassis_id,
+                "chassis_type": device.get("chassis_type", ""),
                 "error": device.get("error", ""),
                 "warnings": device.get("warnings", []),
                 "detail_retries": device.get("detail_retries"),
@@ -186,15 +196,15 @@ class _Inventory:
             return "", "LLDP 섀시 ID 미확인"
         candidates = self.chassis.get(chassis, set())
         if len(candidates) > 1:
-            return "", "조회 장비 간 섀시 ID 중복"
+            return "", _IdentityConflict.CHASSIS
         addresses = list(_addresses(neighbor))
         local = {ip for ip in addresses if ip in self.nodes}
         if len(local) > 1:
-            return "", "LLDP 관리 주소가 여러 조회 장비와 일치합니다."
+            return "", _IdentityConflict.ADDRESSES
         if local:
             ip = next(iter(local))
             if ip not in candidates and (candidates or self.nodes[ip]["chassis_id"]):
-                return "", "LLDP 섀시 ID와 관리 주소 불일치"
+                return "", _IdentityConflict.MISMATCH
             if not candidates:
                 return ip, "관리 주소만 일치하고 상대 섀시 ID는 미확인입니다."
         if candidates:
@@ -226,7 +236,7 @@ class _Inventory:
         node = self.nodes[peer]
         names = self.port_ids.get((peer, key), set())
         if len(names) > 1:
-            return None, "상대 장비의 LLDP 포트 ID 중복"
+            return None, _IdentityConflict.PORT_ID
         if not names:
             reason = node["error"] or note or "상대 포트 ID를 물리 포트와 대조할 수 없습니다."
             if node["error"] and neighbor.get("system_name"):
@@ -234,17 +244,20 @@ class _Inventory:
             return _Claim((peer, reported), False, reason, key if node["external"] else ""), ""
         target = peer, next(iter(names))
         if source == target:
-            return None, "LLDP가 동일한 장비의 같은 포트를 가리킵니다."
+            return None, _IdentityConflict.SELF
         return _Claim(target, True, note), ""
 
 
 def _issue(source, port, reason):
     endpoint = _endpoint(source, port)
+    conflict = isinstance(reason, _IdentityConflict)
+    if conflict:
+        reason = reason.value
     return {
         "node": source[0],
         "interface": source[1],
         "endpoint": endpoint,
-        "findings": findings(endpoint),
+        "findings": findings(endpoint, state="conflict" if conflict else "", reason=reason),
         "reason": reason,
         "neighbors": [
             {

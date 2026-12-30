@@ -174,6 +174,7 @@ class Jobs:
         self.busy_workspace = None
         self.port_view = None
         self._topology = None
+        self._rx_interrupted = False
         self._layout_secret = secrets.token_bytes(32)
         self.active = None
         self.closing = False
@@ -1247,7 +1248,7 @@ class Jobs:
                 previous = self.topology_snapshot()
                 self._bind_switch_layouts(previous, result)
                 result["changes"] = compare_topology(previous, result)
-                attach_rx_history(previous, result)
+                attach_rx_history(None if self._rx_interrupted else previous, result)
             # A successful session mutation has already taken effect. Do not retain
             # observations from the previous credentials on a late cancel.
             if cancel.is_set() and action not in SESSION_CHANGES:
@@ -1471,7 +1472,13 @@ class Jobs:
                 if action == "ping.trace" and body.get("purpose") == "event" and result:
                     # Run-owned route details follow the history retention/deletion policy.
                     result = {"state": result["state"]}
+                # Progress is reset before each job and starts only after target validation.
+                # Keep the last good graph for display and layout, but do not join RX samples
+                # across a collection that failed or was cancelled after it began.
+                if action == "topology.query" and state != "done" and self.operations.progress:
+                    self._rx_interrupted = True
                 if state == "done" and (action == "topology.query" or action in SESSION_CHANGES):
+                    self._rx_interrupted = False
                     self._topology = None
                     for previous in self.recent.values():
                         if previous["action"] == "topology.query":

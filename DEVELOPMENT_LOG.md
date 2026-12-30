@@ -1,5 +1,11 @@
 # 개발 기록
 
+## 2026-12-30 16:26 KST · 로컬 웹 v1.41.1 광링크 및 지빅 자산 13건 수정
+
+- web-v1.41.0 `ca2604130ad8a9e6677ece6f5928f4d9979f3fa7`의 점검 결과를 [작업지시서와 항목별 회귀 기록](docs/superpowers/plans/2026-12-30-2930f-optic-stability.md)에 연결했다. 송수신 우선순위·LLDP 충돌·실패 구간·자산 중복 등 13건에 대한 모의 시험을 추가했다.
+- local-web에서 `PYTHONPATH=core python -m unittest discover -s tests -p 'test_topology*.py'` 144건, Node 37건, 배포 구성 5건, `tests/browser_topology.py`와 `tests/browser_topology_layout.py` 통과. macOS 웹 전체 523건 중 기존 Windows 전용 오류 5건과 건너뜀 3건을 확인했다.
+- 후보·병합 소스, Windows CI 실행과 설치 파일 검증 및 정식 게시 결과는 기능 PR에 기록한다. 모의 응답 시험만으로 장비별 실제 응답 형식이나 Windows 11 사용자 PC 동작을 확인할 수 없다.
+
 ## 2026-12-30 12:38 KST · 로컬 웹 v1.41.0 광링크 점검 및 지빅 자산
 
 - web-v1.40.0 `6da20c1f17ec10374c6069366466282cad35905a`에서 시작했다. [작업지시서와 항목별 결과](docs/superpowers/plans/2026-12-30-2930f-optic-diagnostics.md)에 점검 우선순위, 방향별 수신 기준, 사양 근거, 수동 수신 추이와 자산 목록의 합격 조건을 기록했다.

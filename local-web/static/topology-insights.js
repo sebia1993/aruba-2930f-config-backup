@@ -58,31 +58,32 @@ function topologyChecks(graph, trend, dbm) {
   function append(item,issue) {
     const ends=issue?[item.endpoint]:[item.a,item.b];
     const fiber=ends.some(end=>end?.medium==='fiber');
-    function record(kind,end,message) {
+    function record(kind,end,message,finding) {
       const key=JSON.stringify(end ? ['port',end.node,end.port,kind,message] : ['edge',item.id,kind,message]);
       if (seen.has(key)) return;
       seen.add(key);
-      buckets.get(kind).push({kind,end,message,item,issue,fiber});
+      buckets.get(kind).push({kind,end,message,item,issue,fiber,finding});
     }
     for (const f of item.findings || []) {
       const kind=f.recent?'recent':f.code==='lldp'?'conflict':
         ['hpe','speed','optic'].includes(f.code)?'mismatch':f.level==='alarm'?'alarm':'warning';
-      record(kind,issue?item.endpoint:item[f.side],f.message);
+      record(kind,issue?item.endpoint:item[f.side],f.message,f);
     }
     for (const end of ends) {
-      if (end?.medium!=='fiber') continue;
-      const optic=end.optic;
-      if (end.optic_error) {
+      if (end?.optic_error) {
         record('hold',end,end.optic_error);
         continue;
       }
+      if (end?.medium!=='fiber') continue;
+      const optic=end.optic;
       if (end.link !== 'Up') {
-        record('hold',end,'링크 '+(end.link || '미확인')+' · 수신 상태 판단 보류');
+        record('hold',end,'링크 '+(end.link || '미확인')+' · 방향별 송수신 비교 보류');
         continue;
       }
       const history=trend(end);
       if (history?.falling) record('falling',end,
-        '최근 3개 수신값이 연속 하락 · 직전보다 '+Number(Math.abs(history.delta).toFixed(9))+' dB 낮음');
+        '최근 3개 수신값이 연속 하락 · 직전보다 '+Number(Math.abs(history.delta).toFixed(9))+' dB 낮음',
+        {code:'falling',side:item.a===end?'a':'b'});
       if (dbm(optic?.rx)===null) {
         record('hold',end,optic?.rx?'수신 RX · 단일 dBm 값 미확인':'수신 RX 미수집');
       } else if (!Object.values(optic?.limits?.rx || {}).some(Number.isFinite)) {
@@ -101,13 +102,14 @@ function topologyChecklist(inspect,endpointName) {
   const list=$('topologyFindings').querySelector('.topo-notes');
   const filter=$('topologyCheckType'), medium=$('topologyCheckMedium'), more=$('topologyCheckMore');
   const count=$('topologyFindingCount'), hint=$('topologyFindingHint');
+  const falling=new Set();
   let rows=[], selected=[], shown=0, incomplete=false;
   function drawMore() {
     const fragment=document.createDocumentFragment();
     const page=selected.slice(shown,shown+50);
-    for (const {kind,item,issue,end,message} of page) {
+    for (const {kind,item,issue,end,message,finding} of page) {
       const name=end?endpointName(end):endpointName(item.a)+' ↔ '+endpointName(item.b);
-      const line=button('',()=>issue?inspect(null,item):inspect(item));
+      const line=button('',()=>issue?inspect(null,item):inspect(item,null,finding));
       const tone=['alarm','conflict'].includes(kind)?'conflict':['hold','recent'].includes(kind)?'topo-muted':'one';
       line.dataset.check=kind;
       line.append(elem('b',topologyCheckLabels[kind],tone),elem('strong',name),elem('span',message));
@@ -144,18 +146,24 @@ function topologyChecklist(inspect,endpointName) {
   function display(graph) {
     rows=topologyChecks(graph,topologyRxTrend,topologyDbm);
     incomplete=graph.nodes.some(n=>!n.external && (n.error||n.warnings?.length||n.lldp_read<n.lldp_total));
+    falling.clear();
+    for (const row of rows) {
+      if (row.kind==='falling' && !row.issue) falling.add(row.item.id);
+      if (row.end?.optic_error) incomplete=true;
+    }
     const active=rows.filter(r=>!['recent','hold'].includes(r.kind)).length;
     count.textContent=active||'';
     count.setAttribute('aria-label','현재 점검 단서 '+active+'건');
     refresh();
   }
   function clear() {
+    falling.clear();
     rows=[]; selected=[]; shown=0; incomplete=false;
     list.replaceChildren(); filter.replaceChildren(); medium.value='';
     more.hidden=true; more.textContent=hint.textContent=count.textContent='';
     count.removeAttribute('aria-label');
   }
-  return {display,clear};
+  return {display,clear,isFalling:id=>falling.has(id)};
 }
 
 
@@ -268,8 +276,7 @@ function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
     const fragment=document.createDocumentFragment();
     fragment.append(new Option(prompt,''));
     for (const item of items) {
-      const extra=item.ip && item.ip !== item.name ? ' · '+item.ip : '';
-      fragment.append(new Option(nodeName(item.id)+extra,item.id));
+      fragment.append(new Option(nodeName(item.id,true),item.id));
     }
     select.replaceChildren(fragment);
     if (items.some(n=>n.id===keep)) select.value=keep;
@@ -295,7 +302,7 @@ function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
     } else if (mode.value==='impact') {
       const result=network.impact(a,b);
       if (!result) return limit([],'선택한 두 스위치 사이에 분석 가능한 연결이 없습니다.');
-      const names=result.lost.map(nodeName);
+      const names=result.lost.map(id=>nodeName(id));
       limit(result.edges,nodeName(a)+' 기준 · '+nodeName(b)+' 제외 시 경로가 사라질 수 있는 장비 '+
         names.length+'대'+(names.length && names.length<=3?' · '+names.join(', '):'')+
         ' · 제외 스위치의 인접 연결도 표시');
@@ -307,7 +314,7 @@ function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
           if (!group.length) continue;
           summary.push(label+' '+group.length+'대');
           affected.lastElementChild.append(elem('b',label),
-            elem('span',group.map(id=>nodeName(id)+(nodes.get(id).ip && nodes.get(id).ip!==nodeName(id)?' ('+nodes.get(id).ip+')':'')).join(', ')));
+            elem('span',group.map(id=>nodeName(id,true)).join(', ')));
         }
         affected.firstElementChild.textContent='영향 후보 전체 · '+summary.join(' · ');
       }
@@ -315,7 +322,7 @@ function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
       const path=network.path(a,b);
       const steps=[a];
       for (const edge of path) steps.push(steps.at(-1)===edge.a.node ? edge.b.node : edge.a.node);
-      limit(path,path.length?'추정 최단 경로 · '+steps.map(nodeName).join(' → '):'두 장비 사이에 분석 가능한 연결이 없습니다.');
+      limit(path,path.length?'추정 최단 경로 · '+steps.map(id=>nodeName(id)).join(' → '):'두 장비 사이에 분석 가능한 연결이 없습니다.');
     }
   };
 
@@ -467,5 +474,5 @@ function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
     groupInputs(); groupOptions();
     $('topologyGroupHint').textContent=groupHint;
   }
-  return {clear,display,resetScope,scope:()=>scope,move,layout,thresholds,location,evidence};
+  return {clear,display,resetScope,isFalling:checks.isFalling,scope:()=>scope,move,layout,thresholds,location,evidence};
 }

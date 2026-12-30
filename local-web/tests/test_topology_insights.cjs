@@ -95,3 +95,20 @@ test('continuous RX decline is a trend even without limits, not a device alarm',
   assert.match(rows[0].message,/0.5/);
   assert.equal(rows[0].end,a);
 });
+
+test('unknown media retain detail errors without turning them into optical media',()=>{
+  const a=port('A','1',{medium:'unknown',optic_error:'지빅 상세 조회 실패',optic:null});
+  const b=port('B','2',{medium:'unknown',optic:null});
+  const rows=checkRows([pair('1',[],a,b)],[{endpoint:a}]);
+  assert.deepEqual(rows.map(r=>[r.kind,r.message,r.fiber]),[['hold',a.optic_error,false]]);
+});
+
+test('an observed alarm on a down port keeps the reading and only suspends directional comparison',()=>{
+  const a=port('A','1',{link:'Down'});
+  const alarm=finding('rx','alarm');
+  const rows=checkRows([pair('1',[alarm],a)]);
+  assert.deepEqual(rows.map(r=>r.kind),['alarm','hold']);
+  assert.equal(rows[0].finding,alarm);
+  assert.match(rows[1].message,/Down.*방향.*비교/);
+  assert.doesNotMatch(rows[1].message,/수신 상태 판단/);
+});
