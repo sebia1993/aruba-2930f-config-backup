@@ -310,12 +310,14 @@ export function createScene(container, callbacks) {
       tag.title = [source.tag.firstChild.textContent+' '+(a.port||'?')+arrow+
         target.tag.firstChild.textContent+' '+(b.port||'?'),edge.label,caption.textContent].join(' · ');
       if (edge.findings?.length) {
+        tag.title += ' · ' + edge.findings.map(item => item.message).join(' · ');
+      }
+      if (edge.findings?.some(item => !item.recent)) {
         const level = edge.findings.some(item => !item.recent && item.level==='alarm') ? 'alarm' : 'warning';
         for (const item of [tag,line]) {
           item.classList.add('topo-flagged');
           item.dataset.findingLevel = level;
         }
-        tag.title += ' · ' + edge.findings.map(item => item.message).join(' · ');
       }
       tag.setAttribute('aria-label',tag.title);
       if (target.kind !== 'switch') tag.classList.add('short');

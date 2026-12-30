@@ -28,6 +28,7 @@ from .port_tools import group_targets
 from .power_history import PowerHistory, sampled_rows
 from .topology_changes import compare as compare_topology
 from .topology_graph import _key as _chassis_key
+from .topology_rx import attach_rx_history
 
 ACTIONS = frozenset(
     [
@@ -1246,6 +1247,7 @@ class Jobs:
                 previous = self.topology_snapshot()
                 self._bind_switch_layouts(previous, result)
                 result["changes"] = compare_topology(previous, result)
+                attach_rx_history(previous, result)
             # A successful session mutation has already taken effect. Do not retain
             # observations from the previous credentials on a late cancel.
             if cancel.is_set() and action not in SESSION_CHANGES:

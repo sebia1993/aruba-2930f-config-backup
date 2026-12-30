@@ -10,6 +10,8 @@
   <link rel="stylesheet" href="/static/port-links.css">
   <link rel="stylesheet" href="/static/backup-tools.css">
   <link rel="stylesheet" href="/static/topology.css">
+  <link rel="stylesheet" href="/static/topology-optics.css">
+  <link rel="stylesheet" href="/static/topology-assets.css">
   <link rel="stylesheet" href="/static/topology-export.css">
   <script src="/static/power-matrix.js" defer></script>
   <script src="/static/app.js" defer></script>
@@ -26,6 +28,8 @@
   <script src="/static/ping-path.js" defer></script>
   <script src="/static/backup-tools.js" defer></script>
   <script src="/static/lan.js" defer></script>
+  <script src="/static/topology-optics.js" defer></script>
+  <script src="/static/topology-assets.js" defer></script>
   <script src="/static/topology-insights.js" defer></script>
   <script src="/static/topology-export.js" defer></script>
   <script src="/static/topology.js" defer></script>
@@ -171,6 +175,9 @@
           <button type="button" aria-controls="topologyFindings" aria-expanded="false">
             <svg viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>점검 단서 <b id="topologyFindingCount"></b>
           </button>
+          <button type="button" aria-controls="topologyAssets" aria-expanded="false">
+            <svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M4 14h16M9 7v3m6-3v3M8 17h2m4 0h2"/></svg>지빅 자산 <b id="topologyAssetCount"></b>
+          </button>
           <button type="button" aria-controls="topologyChanges" aria-expanded="false">
             <svg viewBox="0 0 24 24"><path d="M3 5v5h5M3.5 10a9 9 0 1 1 2 8M12 7v5l3 2"/></svg>변경 이력 <b id="topologyChangeCount"></b>
           </button>
@@ -188,9 +195,15 @@
           </button>
         </div>
         <section class="topo-panel" id="topologyFindings" aria-label="점검 단서" hidden>
-          <p class="hint" id="topologyFindingHint"></p>
+          <div class="topo-line">
+            <label>점검 범위<select id="topologyCheckMedium"><option value="">전체 매체</option><option value="fiber">광링크만</option></select></label>
+            <label>우선순위별 단서<select id="topologyCheckType"></select></label>
+            <p class="hint" id="topologyFindingHint" role="status"></p>
+          </div>
           <div class="topo-notes"></div>
+          <button type="button" id="topologyCheckMore" hidden></button>
         </section>
+        <section class="topo-panel" id="topologyAssets" aria-label="지빅 자산" hidden></section>
         <section class="topo-panel" id="topologyChanges" aria-label="직전 수동 조회와 비교" hidden>
           <p class="hint" id="topologyChangeHint"></p>
           <div class="topo-notes"></div>

@@ -1,0 +1,39 @@
+/* Direction rows keep a receiver under its own physical port. */
+.topo-optics {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:6px; margin-top:9px;
+  font-size:12px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; word-break:keep-all;
+}
+.topo-optic-action { font-weight:650 }
+.topo-optic-names,.topo-optic-flow { display:grid; align-items:center; text-align:center; gap:2px 4px }
+.topo-optic-names { grid-template-columns:repeat(2,minmax(0,1fr)); padding-top:2px }
+.topo-optic-flow {
+  grid-template-columns:minmax(0,1fr) minmax(52px,20%) minmax(0,1fr);
+  background:var(--surface2); padding:7px 5px; border-radius:8px;
+}
+.topo-optic-flow div span { display:block; color:var(--muted) }
+.topo-optic-flow b { font-size:13px }
+.topo-optic-arrow { font-weight:650; color:var(--teal); border-bottom:2px solid; padding-bottom:2px }
+.topo-optic-limit { grid-column:1/-1; color:var(--muted) }
+.topo-optic-flow[data-level=warning] { --optic-tone:var(--topo-warn) }
+.topo-optic-flow[data-level=alarm] { --optic-tone:var(--topo-alert) }
+.topo-optic-flow:is([data-level=alarm],[data-level=warning]) {
+  background:color-mix(in srgb,var(--optic-tone) 10%,var(--surface));
+}
+.topo-optic-flow:is([data-level=alarm],[data-level=warning]) :is(.topo-optic-arrow,.topo-optic-limit),
+.topo-optic-flow[data-rx=a] div:first-child b,.topo-optic-flow[data-rx=b] div:last-of-type b { color:var(--optic-tone,var(--ink)) }
+.topo-optics details { border-top:1px solid var(--stroke) }
+.topo-optics summary { padding:8px 0; color:var(--teal); font-size:12px; min-height:36px }
+.topo-optic-trend strong { display:inline-block; margin-left:7px; color:var(--topo-warn) }
+.topo-optic-trend ol { margin:3px 0; padding:0 }
+.topo-optic-trend li { display:flex; justify-content:space-between; flex-wrap:wrap; gap:3px 9px }
+.topo-optic-origin { margin-bottom:6px; border-radius:6px; background:var(--surface2); padding:7px 9px }
+.topo-optic-origin div:last-child { color:var(--teal) }
+.topo-optic-origins .hint { margin-top:4px }
+@media(max-width:680px), (pointer:coarse) {
+  .topo-optics summary { padding:12px 0; min-height:44px }
+}
+.topo-optic-trend figure { margin:5px 0; padding:7px; background:var(--surface2); border-radius:6px }
+.topo-optic-trend figcaption { color:var(--muted); text-align:center }
+.topo-optic-trend svg { display:block; margin:0 auto 4px; width:100%; max-width:355px; height:auto }
+.topo-optic-trend polyline { fill:none; stroke:var(--teal); stroke-width:1.5 }
+.topo-optic-trend circle { fill:var(--teal) }

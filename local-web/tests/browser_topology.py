@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from browser_qa import enter_ssh_credentials
+from browser_topology_assets import check_assets
 from browser_topology_export import check_expired_exports, check_exports
 from browser_topology_insights import check_changes, check_insights
 from playwright.sync_api import expect, sync_playwright
@@ -20,6 +21,7 @@ from aruba2930f_backup.models import CollectionFailure, ErrorCode
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from browser_topology_diagnostics import check_diagnostics  # noqa: E402
 from localweb.topology_changes import compare  # noqa: E402
 from test_topology_changes import snapshot as topology_snapshot  # noqa: E402
 from test_topology_graph import iface, neighbor, switch  # noqa: E402
@@ -314,6 +316,9 @@ def exercise(browser, url, calls, *, fallback=False):
         expect(table).to_be_empty()
         expect(page.locator("#topologyChanges .topo-notes")).to_be_empty()
         expect(page.locator("#topologyFindings .topo-notes")).to_be_empty()
+        expect(page.locator("#topologyAssets")).to_be_empty()
+        expect(page.locator("#topologyAssetCount")).to_be_empty()
+        expect(page.locator("#topologyCheckType option")).to_have_count(0)
         assert not page.evaluate("sessionStorage.getItem('2930f.topology.view')")
         expect(page.locator("#topologyDetail")).to_be_empty()
         other.close()
@@ -338,6 +343,7 @@ def exercise(browser, url, calls, *, fallback=False):
         page.locator("#dismissStatus").click()
         if shots:
             page.screenshot(path=str(Path(shots) / "topology-fiber.png"), full_page=True)
+        check_assets(page, shots)
         page.locator('button[data-node-id="192.0.2.2"]').click()
         expect(page.locator("#topologyScene button").filter(has_text="AP-201")).to_be_visible()
         expect(page.locator("#topologyDetail")).to_contain_text("일괄 조회 완료 · 개별 재조회 없음")
@@ -345,6 +351,7 @@ def exercise(browser, url, calls, *, fallback=False):
             page.screenshot(path=str(Path(shots) / "topology-expanded.png"), full_page=True)
         explore(page, shots)
         check_insights(page, shots)
+        check_diagnostics(page, shots)
         check_exports(page, shots)
         page.locator("#topologyReset").click()
         page.locator("#topologyList").click()

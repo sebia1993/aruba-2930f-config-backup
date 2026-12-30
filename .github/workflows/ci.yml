@@ -135,7 +135,7 @@ jobs:
           $env:PYTHONPATH = (Resolve-Path ./core).Path
           python -m unittest discover -s tests -p 'test_*.py' -v
           if ($LASTEXITCODE -ne 0) { throw 'Local web tests failed.' }
-          node --test tests/test_power_matrix.cjs tests/test_manual_queue_ui.cjs tests/test_topology_insights.cjs
+          node --test tests/test_power_matrix.cjs tests/test_manual_queue_ui.cjs tests/test_topology_insights.cjs tests/test_topology_optics.cjs
           if ($LASTEXITCODE -ne 0) { throw 'Port matrix, reservation or topology tests failed.' }
 
       - name: Exercise topology, manual reservations and ping in a Windows browser
@@ -178,7 +178,7 @@ jobs:
 
           $extracted = Join-Path $env:RUNNER_TEMP 'local-web-extracted'
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extracted
-          foreach ($asset in 'topology.js', 'topology.css', 'topology-scene.js', 'topology-insights.js', 'topology-export.js', 'topology-export.css', 'three.min.js') {
+          foreach ($asset in 'topology.js', 'topology.css', 'topology-scene.js', 'topology-insights.js', 'topology-optics.js', 'topology-optics.css', 'topology-assets.js', 'topology-assets.css', 'topology-export.js', 'topology-export.css', 'three.min.js') {
             if (!(Test-Path -LiteralPath (Join-Path $extracted "static/$asset") -PathType Leaf)) {
               throw "Missing offline topology asset: $asset"
             }

@@ -196,7 +196,7 @@
   .topo-wide :is(#topologyInspector,#topologyTable) { max-height:max(540px,calc(100dvh - 176px)) }
 }
 @media(max-width:1050px) {
-  .topo-tools { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); padding:4px 8px }
+  .topo-tools { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); padding:4px 8px }
   .topo-tools button[aria-controls=topologyExports] { margin:0 }
   .topo-notes > * { grid-template-columns:65px minmax(0,1fr) }
   .topo-notes span { grid-column:1/-1 }
@@ -221,4 +221,15 @@
 #topologyImpact span { color:var(--muted) }
 @media(max-width:650px) {
   #topologyFocus { width:100%; min-height:44px }
+}
+
+#topologyFindingHint { flex:2 1 300px; margin:0; line-height:1.5 }
+#topologyCheckMore { margin-top:8px }
+#topologyFindings .topo-notes button { min-width:0 }
+#topologyFindings .topo-notes button[data-check=alarm] { border-inline-start:3px solid var(--topo-alert) }
+#topologyFindings .topo-notes button[data-check=recent] { background:var(--field) }
+@media (max-width:720px) {
+  #topologyFindings .topo-line label { min-width:0; flex:1 1 120px }
+  #topologyFindings .topo-line select { padding:5px; width:100%; font-size:13px }
+  #topology .topo-tools button { min-height:44px }
 }

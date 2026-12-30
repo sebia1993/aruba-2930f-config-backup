@@ -41,7 +41,7 @@ except Exception as error:
     # before any listener or device job can start.
     _RUNTIME_IMPORT_ERROR = error
 
-VERSION = "1.40.0"
+VERSION = "1.41.0"
 STATIC = {
     "/": "index.html",
     "/matrix": "matrix.html",
@@ -56,6 +56,10 @@ STATIC = {
             "embed.css",
             "embed.js",
             "port-tools.js",
+            "topology-optics.js",
+            "topology-optics.css",
+            "topology-assets.js",
+            "topology-assets.css",
             "topology-insights.js",
             "topology-export.js",
             "topology-export.css",

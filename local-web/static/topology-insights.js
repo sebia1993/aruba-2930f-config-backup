@@ -46,10 +46,123 @@ function topologyNetwork(graph) {
   return {path,impact,links};
 }
 
-if (typeof module !== 'undefined') module.exports = {network:topologyNetwork};
+// A priority queue for inspection, independent of the LLDP and power verdicts.
+// Keep port-local evidence once even if it appears in both edges and unresolved ports.
+const topologyCheckLabels = {
+  alarm:'현재 경보', warning:'현재 주의', mismatch:'사양 차이', conflict:'LLDP 충돌',
+  falling:'수신 저하', hold:'판단 보류', recent:'최근 이력'
+};
+function topologyChecks(graph, trend, dbm) {
+  const buckets = new Map(Object.keys(topologyCheckLabels).map(key=>[key,[]]));
+  const seen = new Set();
+  function append(item,issue) {
+    const ends=issue?[item.endpoint]:[item.a,item.b];
+    const fiber=ends.some(end=>end?.medium==='fiber');
+    function record(kind,end,message) {
+      const key=JSON.stringify(end ? ['port',end.node,end.port,kind,message] : ['edge',item.id,kind,message]);
+      if (seen.has(key)) return;
+      seen.add(key);
+      buckets.get(kind).push({kind,end,message,item,issue,fiber});
+    }
+    for (const f of item.findings || []) {
+      const kind=f.recent?'recent':f.code==='lldp'?'conflict':
+        ['hpe','speed','optic'].includes(f.code)?'mismatch':f.level==='alarm'?'alarm':'warning';
+      record(kind,issue?item.endpoint:item[f.side],f.message);
+    }
+    for (const end of ends) {
+      if (end?.medium!=='fiber') continue;
+      const optic=end.optic;
+      if (end.optic_error) {
+        record('hold',end,end.optic_error);
+        continue;
+      }
+      if (end.link !== 'Up') {
+        record('hold',end,'링크 '+(end.link || '미확인')+' · 수신 상태 판단 보류');
+        continue;
+      }
+      const history=trend(end);
+      if (history?.falling) record('falling',end,
+        '최근 3개 수신값이 연속 하락 · 직전보다 '+Number(Math.abs(history.delta).toFixed(9))+' dB 낮음');
+      if (dbm(optic?.rx)===null) {
+        record('hold',end,optic?.rx?'수신 RX · 단일 dBm 값 미확인':'수신 RX 미수집');
+      } else if (!Object.values(optic?.limits?.rx || {}).some(Number.isFinite)) {
+        record('hold',end,'수신 RX '+optic.rx+' · 장비 기준 없음');
+      }
+    }
+  }
+  for (const edge of graph.edges) append(edge,false);
+  for (const issue of graph.issues) append(issue,true);
+  return [...buckets.values()].flat();
+}
+
+if (typeof module !== 'undefined') module.exports = {network:topologyNetwork,checks:topologyChecks};
+
+function topologyChecklist(inspect,endpointName) {
+  const list=$('topologyFindings').querySelector('.topo-notes');
+  const filter=$('topologyCheckType'), medium=$('topologyCheckMedium'), more=$('topologyCheckMore');
+  const count=$('topologyFindingCount'), hint=$('topologyFindingHint');
+  let rows=[], selected=[], shown=0, incomplete=false;
+  function drawMore() {
+    const fragment=document.createDocumentFragment();
+    const page=selected.slice(shown,shown+50);
+    for (const {kind,item,issue,end,message} of page) {
+      const name=end?endpointName(end):endpointName(item.a)+' ↔ '+endpointName(item.b);
+      const line=button('',()=>issue?inspect(null,item):inspect(item));
+      const tone=['alarm','conflict'].includes(kind)?'conflict':['hold','recent'].includes(kind)?'topo-muted':'one';
+      line.dataset.check=kind;
+      line.append(elem('b',topologyCheckLabels[kind],tone),elem('strong',name),elem('span',message));
+      fragment.append(line);
+    }
+    shown+=page.length;
+    list.append(fragment);
+    more.hidden=shown>=selected.length;
+    more.textContent=more.hidden?'':'다음 '+Math.min(50,selected.length-shown)+'건 보기';
+    hint.textContent=(incomplete?'일부 조회 실패 · ':'')+
+      (selected.length?'선택한 단서 '+shown+' / '+selected.length+'건':'조건에 맞는 단서가 없습니다.')+
+      ' · 전체 조회에서 현재 점검 '+(count.textContent||'0')+'건 (판단 보류·최근 이력 제외)';
+  }
+  function refresh() {
+    const scope=medium.value==='fiber'?rows.filter(r=>r.fiber):rows;
+    const totals=new Map();
+    for (const {kind} of scope) totals.set(kind,(totals.get(kind)||0)+1);
+    const value=filter.value;
+    filter.replaceChildren(new Option('전체 단서 · '+scope.length,''));
+    for (const [key,label] of Object.entries(topologyCheckLabels))
+      filter.add(new Option(label+' · '+(totals.get(key)||0),key));
+    filter.value=value;
+    selected=value?scope.filter(r=>r.kind===value):scope;
+    list.replaceChildren();
+    list.scrollTop=shown=0;
+    drawMore();
+  }
+  more.onclick=()=>{
+    const last=shown;
+    drawMore();
+    list.children[last]?.focus();
+  };
+  filter.onchange=medium.onchange=refresh;
+  function display(graph) {
+    rows=topologyChecks(graph,topologyRxTrend,topologyDbm);
+    incomplete=graph.nodes.some(n=>!n.external && (n.error||n.warnings?.length||n.lldp_read<n.lldp_total));
+    const active=rows.filter(r=>!['recent','hold'].includes(r.kind)).length;
+    count.textContent=active||'';
+    count.setAttribute('aria-label','현재 점검 단서 '+active+'건');
+    refresh();
+  }
+  function clear() {
+    rows=[]; selected=[]; shown=0; incomplete=false;
+    list.replaceChildren(); filter.replaceChildren(); medium.value='';
+    more.hidden=true; more.textContent=hint.textContent=count.textContent='';
+    count.removeAttribute('aria-label');
+  }
+  return {display,clear};
+}
+
 
 // Reading an observation, editing its layout and following a path are all local operations.
 function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
+  const checks=topologyChecklist(inspect,endpointName);
+  const assets=topologyAssets($('topologyAssets'),inspect,endpointName);
   const tools = document.querySelectorAll('.topo-tools [aria-controls]');
   const start=$('topologyStart'), end=$('topologyEnd'), mode=$('topologyMode');
   const area=$('topologyScope'), results=$('topologyResults'), wide=$('topologyWide');
@@ -89,7 +202,7 @@ function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
       if (finding.code==='lldp') continue; // Already shown as the LLDP reason.
       const tag=finding.recent?'최근 이력':finding.level==='alarm'?'경보':'주의';
       const text=(finding.side?'포트 '+finding.side.toUpperCase()+' · ':'')+finding.message;
-      const row=elem('p',undefined,'topo-evidence '+(tag==='경보'?'conflict':'one'));
+      const row=elem('p',undefined,'topo-evidence '+(finding.recent?'topo-muted':tag==='경보'?'conflict':'one'));
       row.append(elem('strong',tag),document.createTextNode(text));
       detail.append(row);
     }
@@ -102,33 +215,6 @@ function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
     const line=onPick ? button('',onPick) : elem('div');
     line.append(elem('b',badge,style),elem('strong',title),elem('span',reason));
     list.append(line);
-  }
-  function findings() {
-    const list=$('topologyFindings').lastElementChild;
-    list.replaceChildren();
-    const seen=new Set();
-    function append(item,issue) {
-      for (const f of item.findings || []) {
-        const end=issue ? item.endpoint : item[f.side];
-        // Port evidence can also appear in the unresolved ports panel.
-        // Equal mismatch messages on different links are distinct observations.
-        const key=JSON.stringify(end ? ['port',end.node,end.port,f.message] :
-          ['edge',item.id,f.code,f.message]);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const name=end ? endpointName(end) : endpointName(item.a)+' ↔ '+endpointName(item.b);
-        const alarm=!f.recent && f.level==='alarm';
-        row(list,f.recent?'최근 이력':alarm?'경보':'주의',name,f.message,
-          issue?()=>inspect(null,item):()=>inspect(item),alarm?'conflict':'one');
-      }
-    }
-    for (const edge of graph.edges) append(edge,false);
-    for (const issue of graph.issues) append(issue,true);
-    const count=$('topologyFindingCount');
-    count.textContent=seen.size || '';
-    $('topologyFindingHint').textContent=(seen.size?'전체 조회 기준입니다. 행을 선택하면 해당 포트로 이동합니다. ':
-      '이번 조회에서 확인된 점검 단서가 없습니다. ')+
-      '광세기 기준이 없으면 정상 여부를 알 수 없습니다. 최근 이력은 현재 상태와 다를 수 있습니다.';
   }
   function changes(edges) {
     const {state,at,items}=graph.changes || {state:'first',items:[]};
@@ -355,8 +441,8 @@ function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
     groupInputs();
     $('topologyGroupHint').textContent=groupHint;
     $('topologyChanges').lastElementChild.replaceChildren();
-    $('topologyFindings').lastElementChild.replaceChildren();
-    for (const key of ['ChangeCount','FindingCount','ChangeHint','FindingHint']) $('topology'+key).textContent='';
+    checks.clear(); assets.clear();
+    for (const key of ['ChangeCount','ChangeHint']) $('topology'+key).textContent='';
     try { sessionStorage.removeItem(storageKey); } catch { /* storage may be unavailable */ }
   }
   function display(result,index,edges) {
@@ -370,7 +456,7 @@ function topologyReview({redraw, filter, inspect, endpointName, nodeName}) {
       remember();
     }
     edit(null); resetScope();
-    findings(); changes(edges);
+    checks.display(graph); assets.display(graph); changes(edges);
     // An external neighbor ID can denote a different device on the next read.
     start.value=end.value=group.value='';
     focus.hidden=switches.length<=24;

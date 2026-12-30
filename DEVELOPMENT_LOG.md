@@ -1,5 +1,11 @@
 # 개발 기록
 
+## 2026-12-30 12:38 KST · 로컬 웹 v1.41.0 광링크 점검 및 지빅 자산
+
+- web-v1.40.0 `6da20c1f17ec10374c6069366466282cad35905a`에서 시작했다. [작업지시서와 항목별 결과](docs/superpowers/plans/2026-12-30-2930f-optic-diagnostics.md)에 점검 우선순위, 방향별 수신 기준, 사양 근거, 수동 수신 추이와 자산 목록의 합격 조건을 기록했다.
+- local-web에서 `PYTHONPATH=core python -m unittest discover -s tests`로 509건 중 기존 macOS 오류 5건, 건너뜀 3건을 확인했다. 구성도 130건, Node 34건, 패키지 구성 5건과 `tests/browser_topology.py`, `tests/browser_topology_layout.py`는 통과했다. 작은 화면에서 첫 연결 행이 잘리는 문제와 미확인 모델 분류를 수정한 뒤 재검증했다.
+- Windows 검증과 게시 결과는 후보 및 main SHA, CI 실행 기록, 설치 파일 해시와 함께 기능 PR에 남긴다. 실장비나 Windows 11 사용자 PC는 별도 확인 대상이다.
+
 ## 2026-12-30 10:56 KST · 로컬 웹 v1.40.0 정식 배포 준비
 
 - web-v1.39.0 `27077802c9c8a6c7966bc9da7e11240b6d3bc574`을 기준으로 서버와 설치 페이로드, 다운로드 안내 및 변경 기록의 버전을 맞췄다. [제조사 사양 대조 작업지시서](docs/superpowers/plans/2026-12-30-2930f-hpe-reference.md)에 기존 모의 장비 검증과 한계를 기록했다.

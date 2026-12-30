@@ -88,7 +88,7 @@ window.topologyTools = (() => {
       '링크': end.link || '미확인',
       '속도': end.speed,
       '인터페이스': end.interface_type || media[end.medium],
-      '지빅': optic ? [optic.type,optic.model].filter(Boolean).join(' · ') || '종류 미확인'
+      '지빅': optic ? [optic.type,topologyOpticId(optic.model)].filter(Boolean).join(' · ') || '종류 미확인'
         : end.medium === 'copper' ? '' : '미확인',
       'HPE 모델 사양': end.hpe_spec?.replace(' nm','\u00a0nm'),
       '파장': optic?.wavelength,
@@ -99,7 +99,7 @@ window.topologyTools = (() => {
       '수신 RX': optic?.rx,
       'TX 기준': review.thresholds(optic?.limits?.tx),
       'RX 기준': review.thresholds(optic?.limits?.rx),
-      '일련번호': optic?.serial,
+      '일련번호': topologyOpticId(optic?.serial),
       '조회 안내': end.optic_error || node?.error || (node?.external ? 'LLDP 이웃 · 직접 조회 안 함' : '')
     };
   }
@@ -157,6 +157,7 @@ window.topologyTools = (() => {
     $('topologyNext').disabled = position === visible.edges.length - 1;
     detail.append(elem('p', edge.reason, 'topo-reason'));
     review.evidence(detail,edge);
+    topologyOpticDetail(detail,edge,endpointName);
     detail.append(comparison(edge.a,edge.b));
     if (edge.a.optic || edge.b.optic) detail.append(elem('p',
       '지원 매체와 거리는 지빅 사양입니다. 설치된 케이블의 실제 등급과 길이는 미확인입니다.', 'hint'));
@@ -318,7 +319,11 @@ window.topologyTools = (() => {
         }
         const label = row.insertCell();
         label.textContent = e.label;
-        if (e.findings?.length) label.append(elem('small','점검 단서 ' + e.findings.length,'one'));
+        if (e.findings?.length) {
+          const current=e.findings.filter(f=>!f.recent).length;
+          if (current) label.append(elem('small','점검 단서 ' + current,'one'));
+          if (current<e.findings.length) label.append(elem('small','최근 이력 ' + (e.findings.length-current)));
+        }
         const pick = button(labels[e.state], () => showEdge(e.id), e.state);
         pick.setAttribute('aria-label', endpointName(e.a) + ' / ' + endpointName(e.b) + ' · ' + labels[e.state]);
         row.insertCell().append(pick);
@@ -331,6 +336,7 @@ window.topologyTools = (() => {
     selectedEdge = null; selectedNode = item.node;
     heading('포트 상세', '상대 미확인', 'one');
     review.evidence(detail,item);
+    if (item.endpoint) topologyOpticDetail(detail,item,endpointName);
     if (item.endpoint) detail.append(comparison(item.endpoint));
     detail.append(elem('p', item.reason));
     for (const n of item.neighbors || []) detail.append(elem('p',
