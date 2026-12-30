@@ -72,6 +72,9 @@
 .topo-compare thead { color:var(--teal); background:var(--active) }
 .topo-compare tbody th,.topo-missing { font-weight:400; color:var(--muted) }
 .topo-compare tbody tr:first-child td { font-weight:700; font-size:13px }
+.topo-compare .topo-spec { background:var(--active) }
+.topo-compare .topo-spec td { text-wrap:balance; word-break:keep-all }
+.topo-compare .topo-spec th { color:var(--teal); font-weight:650 }
 .topo-compare tbody tr:hover { background:var(--hover) }
 .topo-values { margin-top:10px }
 #topologyDetail .topo-values button { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 10px; width:100%; text-align:left; white-space:normal; padding:11px 12px }

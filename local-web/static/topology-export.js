@@ -23,6 +23,7 @@ window.topologyExport = (() => {
       [node.ip !== label && node.ip, end.link || '링크 미확인', end.speed, end.optic?.model]
         .filter(Boolean).join('  ·  ')
     ];
+    if (end.hpe_spec) lines.push('HPE 모델 사양 · ' + end.hpe_spec);
     const value = v => v == null || v === '' ? '미확인' : v;
     if (end.optic || end.medium === 'fiber') {
       lines.push('TX ' + value(end.optic?.tx) + '    RX ' + value(end.optic?.rx));
@@ -88,7 +89,8 @@ window.topologyExport = (() => {
           ctx.roundRect(x,y,460,110,14);
           ctx.fill();
           const lines = endpoint(nodes,end);
-          lines.forEach((line,j) => text(line,x+18,y+62+(j-(lines.length-1)/2)*24,
+          const step = lines.length > 4 ? 20 : 24;
+          lines.forEach((line,j) => text(line,x+18,y+62+(j-(lines.length-1)/2)*step,
             424,j ? 17 : 21,j ? muted : ink,!j));
         }
         ctx.save();

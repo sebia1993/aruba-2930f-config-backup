@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from ipaddress import ip_address
 
-from .topology_optics import findings
+from .topology_optics import findings, hpe_spec
 
 # AOS-S displays MAC addresses in several layouts. Never strip arbitrary
 # punctuation from opaque LLDP IDs or turn a port description into an ID.
@@ -85,6 +85,7 @@ def _endpoint(key: Port, port: dict) -> dict:
         "port_id": port.get("port_id", ""),
         "interface_type": port.get("interface_type", ""),
         "optic": port.get("optic"),
+        "hpe_spec": hpe_spec(port.get("optic")),
         "optic_error": port.get("optic_error", ""),
     }
 

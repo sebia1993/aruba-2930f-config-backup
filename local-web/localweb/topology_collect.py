@@ -217,13 +217,19 @@ def _detail(output, port):
             fields[key] = _text(value)
     if not fields.get("type") and not fields.get("model"):
         raise _invalid("지빅 상세 정보를 확인하지 못했습니다.")
+    # An empty detail field is not a replacement for a verified inventory value.
+    for key in ("type", "model", "serial"):
+        if not fields.get(key):
+            fields.pop(key, None)
     fields["diagnostics"] = diagnostics(lines, fields)
     return fields
 
 
 def _kind(value):
+    if value.upper() == "1000T-SFP":
+        return "1G-T"
     match = re.fullmatch(
-        r"(1000|1G|10G|10000)(?:BE|B|BASE)?[- ]?(SR|LR|LRM|ER|SX|LX|BX[- ]?[UD]|T|DAC)",
+        r"(1000|1G|10G|10000)(?:BE|B|BASE)?[- ]?(SR|LR|LRM|ER|SX|LX|LH|BX[- ]?[UD]|T|DAC)",
         value.upper(),
     )
     if not match:
@@ -238,7 +244,7 @@ def _media(distance, kind):
     single = re.search(r"\b(?:SMF?|single[- ]?mode|9\s*[uµμ]m|OS[12])\b", distance, re.I)
     if not multi and not single:
         multi = kind in {"10G-SR", "1G-SX"}
-        single = kind in {"10G-LR", "10G-ER"}
+        single = kind in {"1G-LH", "10G-LR", "10G-ER"}
     return " / ".join(
         label
         for supported, label in ((multi, "멀티모드 (MMF)"), (single, "싱글모드 (SMF)"))
@@ -346,7 +352,7 @@ def _medium(interface_type, optic):
         if re.search(r"RJ-?45|\bcopper\b|[0-9](?:G(?:BE)?)?(?:BASE)?-?TX?\b", value, re.I):
             return "copper"
         if re.search(
-            r"(?:\b|\d|[0-9]G(?:BE)?|BASE)(?:SX|LX|LRM?|SR|ER|BX(?:-[UD])?)\b|^(?:LC|SC|MPO)$",
+            r"(?:\b|\d|[0-9]G(?:BE)?|BASE)(?:SX|LX|LH|LRM?|SR|ER|BX(?:-[UD])?)\b|^(?:LC|SC|MPO)$",
             value,
             re.I,
         ):

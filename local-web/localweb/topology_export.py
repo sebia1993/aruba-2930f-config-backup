@@ -99,10 +99,11 @@ def _write_sheets(book, graph, chosen):
             ("송신 TX", 20),
             ("수신 RX", 20),
             ("조회 안내", 44),
+            ("HPE 모델 사양", 52),
         ],
     )
     links.auto_filter.ref = f"A1:I{len(chosen) + 1}"
-    ports.auto_filter.ref = f"A1:S{2 * len(chosen) + 1}"
+    ports.auto_filter.ref = f"A1:T{2 * len(chosen) + 1}"
     for number, edge in enumerate(chosen, start=1):
         a, b = edge["a"], edge["b"]
         findings = []
@@ -153,6 +154,7 @@ def _write_sheets(book, graph, chosen):
                 _power(ports, optic.get("tx")),
                 _power(ports, optic.get("rx")),
                 note or ("LLDP 이웃 · 직접 조회 안 함" if node.get("external") else "—"),
+                end.get("hpe_spec") or "—",
             )
 
 
