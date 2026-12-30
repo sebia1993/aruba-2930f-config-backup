@@ -35,7 +35,7 @@ FIXED = {
     "show stacking",
 }
 VARIABLE = re.compile(rf"(?:{LLDP} [a-z0-9/,\-]+|{OPTIC} [a-z0-9/]+ detail)")
-STANDARD = re.compile(r"(?:1|10)G-(?:SR|LR|LRM|ER|SX|LX|BX[- ]?[UD]|T|DAC)")
+STANDARD = re.compile(r"(?:1|10)G-(?:SR|LR|LRM|ER|SX|LX|LH|BX[- ]?[UD]|T|DAC)")
 MAX_BYTES = 8 * 1024 * 1024
 
 

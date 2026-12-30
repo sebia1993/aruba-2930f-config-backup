@@ -58,6 +58,7 @@ def check_exports(page, shots):
         expect(report).to_be_visible()
         expect(report.locator("tbody tr")).to_have_count(2)
         expect(report).to_contain_text("J9151E")
+        expect(report).to_contain_text("HPE 모델 사양 · SFP+ · 10G-LR · LC · 1310 nm · SMF")
         expect(report).not_to_contain_text("SW-IDC")
         if shots:
             page.pdf(path=str(Path(shots) / "topology-export.pdf"), format="A4")

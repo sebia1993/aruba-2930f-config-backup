@@ -90,6 +90,7 @@ window.topologyTools = (() => {
       '인터페이스': end.interface_type || media[end.medium],
       '지빅': optic ? [optic.type,optic.model].filter(Boolean).join(' · ') || '종류 미확인'
         : end.medium === 'copper' ? '' : '미확인',
+      'HPE 모델 사양': end.hpe_spec?.replace(' nm','\u00a0nm'),
       '파장': optic?.wavelength,
       '커넥터': optic?.connector,
       '지원 매체': optic || end.medium === 'fiber' ? optic?.media || '미확인' : '',
@@ -117,6 +118,7 @@ window.topologyTools = (() => {
     for (const key of Object.keys(columns[0])) {
       if (columns.every(col => missing(col[key]))) continue;
       const row = body.insertRow();
+      if (key === 'HPE 모델 사양') row.className = 'topo-spec';
       const title = elem('th',key);
       title.scope = 'row';
       row.append(title);

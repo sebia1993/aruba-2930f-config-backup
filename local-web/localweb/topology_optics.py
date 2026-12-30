@@ -2,6 +2,50 @@
 
 import re
 from decimal import Decimal
+from typing import NamedTuple
+
+
+class _Spec(NamedTuple):
+    kind: str
+    wavelength: str
+    media: str
+
+    @property
+    def connector(self):
+        return "RJ45" if self.kind == "1G-T" else "LC"
+
+    def label(self):
+        form = "SFP+" if self.kind.startswith("10G-") else "SFP"
+        return " · ".join(
+            filter(None, (form, self.kind, self.connector, self.wavelength, self.media))
+        )
+
+
+# HPE AOS-S and AOS-CX Transceiver Guide, ed. 26. Exact product numbers only.
+# These are nominal specs, not a compatibility matrix, an installed cable, or DOM limits.
+_HPE = {
+    sku: spec
+    for models, spec in (
+        (("J4858C", "J4858D"), _Spec("1G-SX", "850 nm", "MMF")),
+        (("J4859C", "J4859D"), _Spec("1G-LX", "1310 nm", "SMF / 조건부 MMF")),
+        (("J4860C", "J4860D"), _Spec("1G-LH", "1550 nm", "SMF")),
+        (("J9150A", "J9150D"), _Spec("10G-SR", "850 nm", "MMF")),
+        (("J9151A", "J9151D", "J9151E"), _Spec("10G-LR", "1310 nm", "SMF")),
+        (("J9153A", "J9153D"), _Spec("10G-ER", "1550 nm", "SMF")),
+        (("J8177C", "J8177D", "J8177E"), _Spec("1G-T", "", "구리선")),
+    )
+    for sku in models
+}
+
+
+def _spec(optic):
+    return _HPE.get((optic.get("model") or "").strip().upper())
+
+
+def hpe_spec(optic):
+    spec = _spec(optic) if optic else None
+    return spec.label() if spec else ""
+
 
 # Never interpret an old alarm, a bias current or a model specification as a
 # numeric limit. Missing/invalid limits leave that direction unassessed.
@@ -122,19 +166,48 @@ def _known_type(optic):
     kind = optic.get("type", "").upper()
     # Compare standard names only. BX-U/BX-D can be complementary, and
     # different vendor part numbers can implement the same optical standard.
-    if re.fullmatch(r"(?:1G|10G)-(?:SR|LR|LRM|ER|SX|LX|T|DAC)", kind):
+    if re.fullmatch(r"(?:1G|10G)-(?:SR|LR|LRM|ER|SX|LX|LH|T|DAC)", kind):
         return kind
     return ""
+
+
+def _port_findings(side, optic):
+    yield from _power_findings(side, optic)
+    spec = _spec(optic)
+    if not spec:
+        return
+    # Compare only unambiguous fields. A module can report just one supported
+    # medium. Channel lists and unknown connector labels need separate review.
+    differences = []
+    kind = _known_type(optic)
+    if kind and kind != spec.kind:
+        differences.append(f"종류 {kind} / {spec.kind}")
+    connector = (optic.get("connector") or "").upper().replace("-", "")
+    if connector in {"LC", "SC", "RJ45", "MPO"} and connector != spec.connector:
+        differences.append(f"커넥터 {connector} / {spec.connector}")
+    wavelength = optic.get("wavelength") or ""
+    nominal = re.fullmatch(r"(850|1310|1550)(?:\.0+)? nm", wavelength)
+    if nominal and nominal[1] + " nm" != spec.wavelength:
+        differences.append(f"파장 {wavelength} / {spec.wavelength or '해당 없음'}")
+    # A conflicting type could itself have supplied the medium. Avoid reporting it twice.
+    modes = set(re.findall(r"\b(?:MMF|SMF)\b", optic.get("media") or ""))
+    if (not kind or kind == spec.kind) and len(modes) == 1:
+        mode = next(iter(modes))
+        if mode not in spec.media:
+            differences.append(f"지원 매체 {mode} / {spec.media}")
+    if differences:
+        message = f"{optic['model']} · 장비 표시 / HPE 사양 불일치 · " + " · ".join(differences)
+        yield _finding("hpe", message, side=side)
 
 
 def findings(a, b=None, state="", reason=""):
     """Keep historical and per-port evidence independent of LLDP confidence."""
     first = a["optic"] or {}
-    result = list(_power_findings("a", first))
+    result = list(_port_findings("a", first))
     if b is None:
         return result
     second = b["optic"] or {}
-    result.extend(_power_findings("b", second))
+    result.extend(_port_findings("b", second))
     if state == "conflict":
         result.append(_finding("lldp", reason))
     if state == "both":

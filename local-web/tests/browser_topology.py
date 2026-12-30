@@ -328,8 +328,11 @@ def exercise(browser, url, calls, *, fallback=False):
         expect(canvas).to_be_visible(timeout=20000)
         expect(page.locator("#topologySummary")).to_contain_text("양쪽 확인 3")
         expect(page.locator("#topologyDetail")).to_contain_text("J9150D")
+        specs = page.locator("#topologyDetail .topo-spec")
+        expect(specs.get_by_role("cell")).to_have_text(["SFP+ · 10G-SR · LC · 850 nm · MMF"] * 2)
         core_link = page.locator("[data-edge-id]").filter(has_text="10G-LR")
         core_link.click()
+        expect(specs.get_by_role("cell")).to_have_text(["SFP+ · 10G-LR · LC · 1310 nm · SMF"] * 2)
         expect(page.locator("#topologyDetail")).to_contain_text("1310 nm")
         expect(page.locator("#topologyDetail")).to_contain_text("-2.18 dBm")
         page.locator("#dismissStatus").click()
@@ -355,6 +358,9 @@ def exercise(browser, url, calls, *, fallback=False):
         expect(page.locator("#topologySummary")).to_contain_text("정보 불일치 1")
         core_link.click()
         expect(page.locator("#topologyDetail")).to_contain_text("한쪽 확인")
+        expect(specs.get_by_role("cell")).to_have_text(
+            ["SFP+ · 10G-LR · LC · 1310 nm · SMF", "미확인"]
+        )
         expect(page.locator("#topologyDetail")).to_contain_text("SSH 접속 시간 초과")
         expect(page.locator("#topologyDetail")).to_contain_text("J9151E", use_inner_text=True)
         assert page.locator("#topologyDetail").inner_text().count("J9151E") == 1
