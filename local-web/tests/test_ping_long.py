@@ -821,3 +821,36 @@ class LongPingTests(unittest.TestCase):
             self.engine._release(run, other)
             self.assertEqual(self.jobs.active, "other-job")
             self.jobs.active = None
+
+    def test_rejected_oversized_or_unfit_submit_preserves_unexpired_history(self):
+        self.settings["count"] = 1
+        self.start()
+        self.tick()
+        preserved = self.key
+        history = self.engine.history
+        history.set_retention(30, 32)
+
+        # 1) Reservation exceeding 32 MiB retention limit (~49 MiB) must be rejected without pruning.
+        self.settings["count"] = 100_000
+        self.key = "c" * 32
+        with self.assertRaises(ValueError):
+            self.start()
+        with history.connect() as db:
+            self.assertIsNotNone(
+                db.execute("SELECT 1 FROM ping_long_runs WHERE id=?", (preserved,)).fetchone()
+            )
+
+        # 2) Reservation under limit that still fails _check_disk after pruning must roll back.
+        limit = history.policy()["maxMb"] * 1024 * 1024
+        self.settings["count"] = 10
+        self.key = "d" * 32
+        with (
+            patch.object(history, "_used_bytes", return_value=limit),
+            patch.object(type(history.path), "stat", return_value=SimpleNamespace(st_size=limit)),
+            self.assertRaises(ValueError),
+        ):
+            self.start()
+        with history.connect() as db:
+            self.assertIsNotNone(
+                db.execute("SELECT 1 FROM ping_long_runs WHERE id=?", (preserved,)).fetchone()
+            )

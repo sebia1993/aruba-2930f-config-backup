@@ -189,7 +189,7 @@ class LongHistory:
         for row in expired:
             self.delete_completed(db, row[0])
         limit = limit_mb * 1024 * 1024
-        if self._used_bytes(db) + reserve >= limit:
+        if reserve < limit and self._used_bytes(db) + reserve >= limit:
             oldest = db.execute(
                 """SELECT id FROM ping_long_runs
                    WHERE state IN ('done','cancelled','failed','interrupted')

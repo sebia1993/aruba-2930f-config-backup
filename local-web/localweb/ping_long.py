@@ -394,8 +394,15 @@ class LongPing:
             if credentials is None:
                 raise PingAccountRequired()
             expected = plan.total_pairs * settings["count"] * 512
+            limit = self.history.policy()["maxMb"] * 1024 * 1024
+            if (
+                expected >= limit
+                or shutil.disk_usage(self.jobs.directory).free < DISK_RESERVE + expected
+            ):
+                raise ValueError(
+                    "Ping 기록 공간이 부족합니다. 데이터 폴더 여유 공간과 이력을 확인하세요."
+                )
             self.history.prune(db, at=datetime.fromtimestamp(self.wall(), UTC), reserve=expected)
-            db.commit()
             self._check_disk(expected, db=db)
             run = LongRun(key, plan, settings, self.clock(), self.wall(), credentials)
             db.execute(
