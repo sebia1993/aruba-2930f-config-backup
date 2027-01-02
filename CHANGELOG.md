@@ -3,6 +3,14 @@
 이 프로젝트는 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/) 형식을
 따르고 [Semantic Versioning](https://semver.org/lang/ko/)을 사용합니다.
 
+## [web-v1.41.2] - 2027-01-02
+
+- Windows 설치형 실행 환경에서 방화벽 스크립트(`Enable-LAN-Firewall.ps1`) 따옴표 인자 인식, 로컬·공유 리스너의 배타적 소켓 바인딩(`SO_EXCLUSIVEADDRUSE`), 설치·제거 시 매니페스트 및 재분석 지점 검사, 제거 정리 대기와 빌드 시 작업 트리 검증을 보강했습니다.
+- SSH 코어에서 동시 레거시 호스트 키 세션 경쟁을 해소하고 `banner exec` 경계, 로그인 배너 내 `#`/`>` 문자 처리, 포트 제어 명령 에코 검증, PoE 단축 라벨·`mW` 단위 해석과 Windows `known_hosts.json` 교체 재시도를 반영했습니다.
+- 장시간 Ping의 용량 상한(`maxMb`)·WAL 정리 순서 및 저장 실패 시 잠금 보호, `show ip` 무주소 행과 traceroute `<1 ms`·`* Request Timed Out`·Ping 부동소수점 RTT·엑셀 제어문자 제거, 인벤토리 수식 접두사(`=`, `+`, `-`, `@`) 차단을 수정했습니다.
+- 네트워크 구성도의 `-Trk<N>` 트렁크 포트·여러 줄 `System Descr`·`OOBM` 무시·긴 지빅 시리얼·HPE `SFP+DA*` DAC 분류·자가 루프 및 실패 스위치 충돌 검출을 개선했습니다.
+- 서버 종료 전 활성 작업 확인, 포트 제어 결과 미확인(`ControlOutcomeUnknown`) 추적, 손상된 백업 이력 파일 격리, UI 취소·오류 노출·진행창 정리·재연결 및 버튼 잠금 일관성을 수정했습니다.
+
 ## [web-v1.41.1] - 2026-12-30
 
 - 송신 경보와 수신 주의가 동시에 나타날 때의 점검 방향을 바로잡았습니다. 이름이 같은 장비를 관리 주소로 구분하고 LLDP 식별 충돌, 매체 미확인 포트의 상세 오류와 Down 링크의 비교 제한을 표시합니다.

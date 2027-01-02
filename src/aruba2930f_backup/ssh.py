@@ -289,6 +289,7 @@ class NetmikoSSHSession:
         *,
         cancel_event: CancellationSignal | None,
         command: str | None = None,
+        echo_prompt: str | None = None,
     ) -> str:
         connection = self._require_connection()
         deadline = self._clock() + self._options.command_timeout_seconds
@@ -341,7 +342,9 @@ class NetmikoSSHSession:
                         output = output[:-1] + "\r"
                     connection.write_channel(" ")
                 elif _ends_with_prompt(clean_output, prompt):
-                    if command is not None and not _has_command_echo(clean_output, command, prompt):
+                    if command is not None and not _has_command_echo(
+                        clean_output, command, prompt, echo_prompt=echo_prompt
+                    ):
                         self._sleep(0.05)
                         continue
                     # An idle read is not EOF. The candidate must be outside the
@@ -508,6 +511,14 @@ def _read_verified_exec_prompt(connection: Any) -> str:
     return prompt
 
 
+_LOGIN_PROMPT_TAIL_RE = (
+    r"(?:^|[\r\n])[^\r\n>#]*[^\s#\r\n>]"
+    r"(?:[ \t]|\x1b\[[0-?]*[ -/]*[@-~])*[>#]"
+    r"(?:[ \t]|\x1b\[[0-?]*[ -/]*[@-~])*\Z"
+)
+_LOGIN_BANNER_OR_PROMPT_RE = rf"(?i:any key to continue)|{_LOGIN_PROMPT_TAIL_RE}"
+
+
 def _prepare_aruba_login(connection: Any, connect_timeout: float) -> None:
     """Apply only the banner/ANSI portion of Netmiko's HP ProCurve preparation."""
 
@@ -524,7 +535,7 @@ def _prepare_aruba_login(connection: Any, connect_timeout: float) -> None:
 
     try:
         data = reader(
-            pattern=r"(?i:any key to continue)|[>#]",
+            pattern=_LOGIN_BANNER_OR_PROMPT_RE,
             read_timeout=min(3.0, connect_timeout),
         )
     except Exception as exc:
@@ -535,7 +546,7 @@ def _prepare_aruba_login(connection: Any, connect_timeout: float) -> None:
     if re.search(r"any key to continue", data, flags=re.IGNORECASE):
         connection.write_channel(getattr(connection, "RETURN", "\n"))
         try:
-            reader(pattern=r"[>#]", read_timeout=min(3.0, connect_timeout))
+            reader(pattern=_LOGIN_PROMPT_TAIL_RE, read_timeout=min(3.0, connect_timeout))
         except Exception as exc:
             if _is_read_timeout(exc):
                 raise CollectionFailure(
@@ -583,18 +594,41 @@ def _tail_pager_match(output: str) -> re.Match[str] | None:
     return None
 
 
-def _has_command_echo(output: str, command: str, prompt: str) -> bool:
-    first = output.lstrip().split("\n", maxsplit=1)[0].strip()
-    return first in {command, f"{prompt}{command}", f"{prompt} {command}"}
+def _known_prompts(prompt: str, echo_prompt: str | None = None) -> tuple[str, ...]:
+    return (prompt, echo_prompt) if echo_prompt and echo_prompt != prompt else (prompt,)
 
 
-def _strip_command_and_prompt(output: str, command: str, prompt: str) -> str:
+def _command_echo_lines(command: str, prompt: str, echo_prompt: str | None = None) -> set[str]:
+    lines = {command}
+    for current in _known_prompts(prompt, echo_prompt):
+        lines.add(f"{current}{command}")
+        lines.add(f"{current} {command}")
+    return lines
+
+
+def _has_command_echo(
+    output: str, command: str, prompt: str, *, echo_prompt: str | None = None
+) -> bool:
+    prompts = set(_known_prompts(prompt, echo_prompt))
+    echo_lines = _command_echo_lines(command, prompt, echo_prompt)
+    for line in output.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = line.strip()
+        if not stripped or stripped in prompts:
+            continue
+        return stripped in echo_lines
+    return False
+
+
+def _strip_command_and_prompt(
+    output: str, command: str, prompt: str, *, echo_prompt: str | None = None
+) -> str:
+    prompts = set(_known_prompts(prompt, echo_prompt))
     lines = output.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    while lines and not lines[0].strip():
+    while lines and (not lines[0].strip() or lines[0].strip() in prompts):
         lines.pop(0)
     if lines:
         first = lines[0].strip()
-        if first in {command, f"{prompt}{command}", f"{prompt} {command}"}:
+        if first in _command_echo_lines(command, prompt, echo_prompt):
             lines.pop(0)
     while lines and not lines[-1].strip():
         lines.pop()

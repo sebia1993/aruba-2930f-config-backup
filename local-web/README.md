@@ -1,12 +1,12 @@
-# Aruba 2930F 로컬 웹 v1.41.1
+# Aruba 2930F 로컬 웹 v1.41.2
 
 ## Windows 11 x64 설치와 실행
 
-1. [v1.41.1 릴리스](https://github.com/sebia1993/aruba-2930f-config-backup/releases/tag/web-v1.41.1)에서 `Aruba2930F.exe`를 받으세요. 파일 확인용 `Aruba2930F.exe.sha256`과 의존성 목록 `Aruba2930F_v1.41.1_sbom.cdx.json`도 제공합니다. EXE에는 Authenticode 서명이 없습니다.
+1. [v1.41.2 릴리스](https://github.com/sebia1993/aruba-2930f-config-backup/releases/tag/web-v1.41.2)에서 `Aruba2930F.exe`를 받으세요. 파일 확인용 `Aruba2930F.exe.sha256`과 의존성 목록 `Aruba2930F_v1.41.2_sbom.cdx.json`도 제공합니다. EXE에는 Authenticode 서명이 없습니다.
 2. 이전 버전을 사용 중이면 장비 작업이 끝날 때까지 기다린 뒤 **서버 종료**를 누르세요. 기존 설정·DB·이력은 같은 데이터 폴더에 유지됩니다.
 3. **Aruba2930F.exe**를 일반 사용자 권한으로 더블클릭하세요. 처음에는 현재 사용자에게 설치하고 Edge 전용 창을 엽니다. 같은 버전이나 더 높은 버전이 정상 설치돼 있으면 바로 실행합니다. 이후에는 시작 메뉴에서 **Aruba 2930F 네트워크 통합 관리**를 열어도 됩니다.
 
-프로그램 제거 후에도 설정·DB·백업은 보존됩니다. 설치가 중단됐거나 프로그램 파일이 손상된 경우 [설치·실행·복구 정책](https://github.com/sebia1993/aruba-2930f-config-backup/blob/web-v1.41.1/docs/WINDOWS_DISTRIBUTION.md)을 확인하세요.
+프로그램 제거 후에도 설정·DB·백업은 보존됩니다. 설치가 중단됐거나 프로그램 파일이 손상된 경우 [설치·실행·복구 정책](https://github.com/sebia1993/aruba-2930f-config-backup/blob/web-v1.41.2/docs/WINDOWS_DISTRIBUTION.md)을 확인하세요.
 
 ## Ping 테스트와 지원 장비
 
@@ -59,7 +59,7 @@ JL320A의 기본 포트는 독립형에서 `1`처럼 번호로 입력합니다. 
 
 스위치마다 지빅과 LLDP 상세 정보를 각각 한 번에 읽습니다. LLDP 요약표를 제공하는 스위치는 모든 포트의 이웃 수를 상세 결과와 대조합니다. 일괄 명령을 지원하지 않거나 이웃 수가 다르는 등 응답을 확인할 수 없으면 해당 항목만 포트별로 다시 읽습니다. 스위치를 선택하면 지빅과 LLDP를 개별 재조회한 포트 수를 볼 수 있습니다. 최종 오류는 포트 상세에서 확인할 수 있습니다.
 
-**HPE 모델 사양**은 지빅 제품번호가 [내장된 HPE 사양표 16종](https://github.com/sebia1993/aruba-2930f-config-backup/blob/web-v1.41.1/docs/superpowers/plans/2026-12-30-2930f-hpe-reference.md)과 정확히 일치할 때 표시합니다. 연결을 선택하면 양쪽의 공칭 규격을 장비가 보고한 값과 함께 볼 수 있습니다. 예를 들어 J4859D는 싱글모드(SMF)도, 조건에 맞는 멀티모드(MMF)도 지원합니다. 모델 사양과 장비 표시가 명확히 다르면 **점검 단서**에서 해당 포트를 확인하세요. 이 표는 오프라인으로 동작하며 모델만으로 실제 광세기나 장비 호환성을 판정하지 않습니다.
+**HPE 모델 사양**은 지빅 제품번호가 [내장된 HPE 사양표 16종](https://github.com/sebia1993/aruba-2930f-config-backup/blob/web-v1.41.2/docs/superpowers/plans/2026-12-30-2930f-hpe-reference.md)과 정확히 일치할 때 표시합니다. 연결을 선택하면 양쪽의 공칭 규격을 장비가 보고한 값과 함께 볼 수 있습니다. 예를 들어 J4859D는 싱글모드(SMF)도, 조건에 맞는 멀티모드(MMF)도 지원합니다. 모델 사양과 장비 표시가 명확히 다르면 **점검 단서**에서 해당 포트를 확인하세요. 이 표는 오프라인으로 동작하며 모델만으로 실제 광세기나 장비 호환성을 판정하지 않습니다.
 
 싱글모드·멀티모드와 지원 거리는 지빅이 지원하는 규격입니다. 실제 포설된 광케이블의 등급과 길이, 패치패널 경로는 이 조회로 확인할 수 없습니다. LLDP를 알리지 않는 단말이나 지빅 진단 정보를 제공하지 않는 장비에서는 일부 항목이 미확인으로 남습니다.
 

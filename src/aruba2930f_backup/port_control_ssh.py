@@ -65,9 +65,9 @@ class PortControlSSHSession(NetmikoSSHSession):
         config_prompt = f"{prompt[:-1]}(config)#"
         command = _OPERATIONS[action].format(port=port)
         try:
-            self._exchange("configure terminal", config_prompt)
+            self._exchange("configure terminal", config_prompt, echo_prompt=prompt)
             self._exchange(command, config_prompt)
-            self._exchange("end", prompt)
+            self._exchange("end", prompt, echo_prompt=config_prompt)
             self._prompt = prompt
         except Exception as exc:
             failure = _mapped_failure(exc, during="command")
@@ -106,14 +106,21 @@ class PortControlSSHSession(NetmikoSSHSession):
             )
         return self._require_cached_prompt()
 
-    def _exchange(self, command: str, expected_prompt: str) -> str:
+    def _exchange(
+        self, command: str, expected_prompt: str, *, echo_prompt: str | None = None
+    ) -> str:
         """Private primitive; public methods generate every command internally."""
 
         connection = self._require_connection()
         if hasattr(connection, "clear_buffer"):
             connection.clear_buffer()
         connection.write_channel(connection.normalize_cmd(command))
-        raw = self._read_until_prompt(expected_prompt, cancel_event=None)
-        output = _strip_command_and_prompt(raw, command, expected_prompt)
+        raw = self._read_until_prompt(
+            expected_prompt,
+            cancel_event=None,
+            command=command,
+            echo_prompt=echo_prompt,
+        )
+        output = _strip_command_and_prompt(raw, command, expected_prompt, echo_prompt=echo_prompt)
         validate_cli_response(command, output)
         return output

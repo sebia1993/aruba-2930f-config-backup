@@ -38,7 +38,7 @@ $server = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'server.py')).FullName
 $runtime = Join-Path $PSScriptRoot 'runtime'
 $allowedExecutables = @((Join-Path $runtime 'python.exe'), (Join-Path $runtime 'pythonw.exe'))
 # The product launcher runs the adjacent, absolute server.py as the script argument.
-$launchPattern = '^\s*(?:"[^"]+"|\S+)\s+(?:-B\s+)?(?:-X\s+utf8\s+)?(?:"' +
+$launchPattern = '^\s*(?:"[^"]+"|\S+)\s+(?:(?:"-B"|-B)\s+)?(?:(?:"-X"|-X)\s+(?:"utf8"|utf8)\s+)?(?:"' +
     [regex]::Escape($server) + '"|' + [regex]::Escape($server) + ')(?:\s|$)'
 $matchesFound = @(
     foreach ($socket in @(Get-NetTCPConnection -State Listen -LocalPort $listenPort -ErrorAction SilentlyContinue)) {

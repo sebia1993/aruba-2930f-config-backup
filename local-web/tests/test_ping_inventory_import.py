@@ -97,12 +97,27 @@ class InventoryImportTests(unittest.TestCase):
         )
 
     def test_clipboard_formulas_flag_their_rows_and_columns(self):
-        preview = preview_inventory({"text": "장비 Hostname\tSW IP\tBB\n=1+1\t192.0.2.1\t=1+2"})
+        preview = preview_inventory(
+            {
+                "text": "장비 Hostname\tSW IP\tBB\n"
+                "=1+1\t192.0.2.1\t=1+2\n"
+                "+1+1\t192.0.2.2\t198.51.100.1\n"
+                "-cmd|a\t192.0.2.3\t198.51.100.2\n"
+                "@SUM(A1)\t192.0.2.4\t198.51.100.3\n"
+                '"\t=1+1"\t192.0.2.5\t198.51.100.4'
+            }
+        )
         errors = preview["rows"][0]["errors"]
         self.assertEqual(len(errors), 2)
         self.assertTrue(any("2행 장비 Hostname" in error for error in errors))
         self.assertTrue(any("2행 BB" in error for error in errors))
         self.assertNotIn("=1+1", repr(preview))
+        for idx, forbidden in enumerate(("+1+1", "-cmd|a", "@SUM(A1)", "=1+1"), start=1):
+            self.assertTrue(
+                any("수식 대신 값" in err for err in preview["rows"][idx]["errors"]),
+                preview["rows"][idx],
+            )
+            self.assertNotIn(forbidden, repr(preview["rows"][idx]))
 
     def test_clipboard_input_bounds(self):
         table = "SW IP\tBB\n192.0.2.1\t198.51.100.1"

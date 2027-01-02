@@ -44,8 +44,14 @@ class HttpsRedirect(BaseHTTPRequestHandler):
 
 class LanListener(ThreadingHTTPServer):
     is_lan = True
+    allow_reuse_address = False
     daemon_threads = True
     request_queue_size = 64
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, owner, address, port, context, fingerprint):
         self.context = context

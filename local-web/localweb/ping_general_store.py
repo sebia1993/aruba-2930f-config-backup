@@ -9,6 +9,8 @@ from .ping_tools import PingPlan
 
 
 def prepare(db):
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=5000")
     db.execute(
         "CREATE TABLE IF NOT EXISTS general_ping_runs ("
         "id TEXT PRIMARY KEY, plan TEXT NOT NULL, pair_indices TEXT NOT NULL, result TEXT)"
@@ -27,7 +29,7 @@ def prepare(db):
 
 def before_send(path, run_id, slot):
     # A crash after this commit and before the SSH write still counts as uncertain.
-    with closing(sqlite3.connect(path)) as db, db:
+    with closing(sqlite3.connect(path, timeout=5)) as db, db:
         db.execute(
             "INSERT INTO general_ping_slots(run_id,pair_index,started) VALUES(?,?,?)",
             (run_id, slot.index, slot.started),
@@ -35,7 +37,7 @@ def before_send(path, run_id, slot):
 
 
 def record(path, run_id, row):
-    with closing(sqlite3.connect(path)) as db, db:
+    with closing(sqlite3.connect(path, timeout=5)) as db, db:
         db.execute(
             "INSERT INTO general_ping_slots(run_id,pair_index,stream_index,row_json) "
             "VALUES(?,?,?,?) ON CONFLICT(run_id,pair_index) DO UPDATE SET "

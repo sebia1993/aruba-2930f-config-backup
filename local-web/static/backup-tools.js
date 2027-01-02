@@ -81,8 +81,12 @@
     drawDevices();
   }
 
-  function showSummary(area, rows) {
+  function hideProgress() {
     live.hidden = true; lastDevices = ''; devices = []; first = 0;
+  }
+
+  function showSummary(area, rows) {
+    hideProgress();
     const success = rows.filter(r=>r.status === 'success').length;
     const exhausted = rows.filter(r=>r.status === 'retry_exhausted').length;
     const cancelled = rows.filter(r=>r.status === 'cancelled').length;
@@ -105,7 +109,7 @@
     area.append(block);
   }
 
-  window.backupTools = {onProgress,showSummary,readIPs};
+  window.backupTools = {onProgress,showSummary,hideProgress,readIPs};
 })();
 
 // Static support metadata. Request text is built from this catalog, never from input values or table contents.

@@ -524,7 +524,7 @@ _REPLY = re.compile(
     re.IGNORECASE,
 )
 _TIMEOUT = re.compile(r"^(?:request timed out|no response from destination)\.?$", re.I)
-_UNREACHABLE = re.compile(r"^(?:the )?destination (?:address |host )?is unreachable\.?$", re.I)
+_UNREACHABLE = re.compile(r"^(?:the )?destination (?:address |host )?(?:is )?unreachable\.?$", re.I)
 _SOURCE_ERROR = re.compile(
     r"^(?:invalid source (?:ip )?address|source (?:ip )?address is not valid|"
     r"invalid source vlan|source vlan has no ip address)\.?$",
@@ -592,10 +592,12 @@ def _from_replies(sent: int, received: int, replies) -> PingObservation:
     values = [float(value) for value in times]
     if not all(isfinite(value) and value >= 0 for value in values):
         return _measured(sent, received)
+    low, high = min(values), max(values)
+    avg = min(max(round(sum(values) / len(values), 6), low), high)
     return _measured(
         sent,
         received,
-        tuple(str(value) for value in (min(values), sum(values) / len(values), max(values))),
+        tuple(str(value) for value in (low, avg, high)),
         origin="replies",
     )
 
@@ -631,9 +633,18 @@ def parse_ping_output(
         if any(regex.fullmatch(line) for line in lines)
     }
     if errors:
-        if len(errors) != 1 or summaries or replies:
+        if len(errors) != 1 or replies:
             return unknown
-        return PingObservation(errors.pop())
+        status = errors.pop()
+        if summaries:
+            if status != "unreachable" or len(summaries) != 1 or statistics:
+                return unknown
+            sent, received = int(summaries[0][1]), int(summaries[0][2])
+            reported_loss = float(summaries[0][3])
+            if sent != repetitions or received != 0 or abs(reported_loss - 100.0) > 1:
+                return unknown
+            return PingObservation("unreachable", sent, 0, 100.0)
+        return PingObservation(status)
     if summaries:
         if len(summaries) != 1 or len(statistics) > 1:
             return unknown
@@ -653,7 +664,10 @@ def parse_ping_output(
             return unknown
         if statistics:
             return _measured(sent, received, statistics[0].groups(), origin="summary")
-        if replies and _numbered_replies(replies, repetitions):
+        if replies and (
+            _numbered_replies(replies, repetitions)
+            or (repetitions == 1 and received == 1 and len(replies) == 1 and replies[0][2] is None)
+        ):
             return _from_replies(sent, received, replies)
         return _measured(sent, received)
     # The documented one-shot response has no summary.

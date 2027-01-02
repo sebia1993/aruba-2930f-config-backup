@@ -198,3 +198,75 @@ for (const [scenario, liveId, sameScope, expected] of [
     assert.equal(view, expected);
   });
 }
+
+test('cable matchesResumedScope accepts matching direct and raw targets without groups', () => {
+  const script = readFileSync(join(__dirname, '../static/cable-tools.js'), 'utf8');
+  const nodes = new Map();
+  const makeNode = (id = '') => ({
+    id, hidden: false, disabled: false, textContent: '', dataset: {}, children: [],
+    addEventListener() {}, setAttribute() {}, querySelector: () => null,
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = [...items]; },
+    closest: () => null,
+  });
+  const $ = id => {
+    if (!nodes.has(id)) nodes.set(id, makeNode(id));
+    return nodes.get(id);
+  };
+  let scope = { label: 'direct', targets: '192.0.2.1 1' };
+  const window = {
+    addEventListener() {},
+    portTools: { cableScope: () => scope },
+  };
+  runInNewContext(script, {
+    window,
+    document: { querySelector: () => makeNode('page'), activeElement: null },
+    sessionStorage: { getItem: () => null, removeItem() {}, setItem() {} },
+    performance: { getEntriesByType: () => [] },
+    $,
+    elem: (tag, text, cls) => ({ tag, textContent: text ?? '', className: cls || '', dataset: {}, children: [], append(...a) { this.children.push(...a); }, replaceChildren(...a) { this.children = [...a]; }, querySelector: () => null, createTHead: () => ({ insertRow: () => ({ append() {} }) }), createTBody: () => ({ insertRow: () => ({ insertCell: () => ({}) }) }), setAttribute() {} }),
+    endpoint: row => Number(row.ssh_port || 22) === 22 ? row.ip : row.ip + ':' + row.ssh_port,
+    controlPortSupported: port => typeof port === 'string' && /^[1-9]\d*(?:\/[1-9]\d*)?$/.test(port),
+    cableStatusLabels: { measured: '측정 완료' },
+    jobNames: {},
+    ui: { jobId: 'job-1', busy: false, token: 'tok' },
+    manualInputBlocked: () => false,
+    withSshAccount() {},
+    run() {},
+    confirmDialog() {},
+    notify() {},
+  });
+  window.cableTools.showResult(
+    { rows: [{ ip: '192.0.2.1', ssh_port: 22, interface: '1', status: 'measured', pairs: [] }] },
+    false,
+    true,
+  );
+  assert.equal($('cableResultTitle').textContent, '재연결한 작업 · 이번 진단 결과');
+  assert.equal($('cableResultCount').textContent, '1포트');
+
+  scope = { label: 'direct', targets: '192.0.2.2 2' };
+  window.cableTools.showResult(
+    { rows: [{ ip: '192.0.2.1', ssh_port: 22, interface: '1', status: 'measured', pairs: [] }] },
+    false,
+    true,
+  );
+  assert.equal($('cableResultTitle').textContent, '진단 결과');
+  assert.match($('cableResult').children[0].textContent, /대상이?.*다릅니다|대상과 현재 선택이 다릅니다/);
+});
+
+test('frontend UI regressions stay guarded in backup-tools, app, and matrix', () => {
+  const backupTools = readFileSync(join(__dirname, '../static/backup-tools.js'), 'utf8');
+  assert.match(backupTools, /function hideProgress\(\)/);
+  assert.match(backupTools, /window\.backupTools\s*=\s*\{onProgress,showSummary,hideProgress,readIPs\}/);
+
+  const appJs = readFileSync(join(__dirname, '../static/app.js'), 'utf8');
+  assert.match(appJs, /monitor\(\)\?\.setControlBusy\?\.\(manualInputBlocked\(\),\s*ui\.busy \|\| !ui\.token\)/);
+  assert.match(appJs, /window\.backupTools\?\.hideProgress\?\.\(\)/);
+  assert.match(appJs, /bulkApprove\.dataset\.job\s*=\s*''/);
+  assert.match(appJs, /bulkForget\.dataset\.job\s*=\s*''/);
+
+  const matrixHtml = readFileSync(join(__dirname, '../static/matrix.html'), 'utf8');
+  assert.match(matrixHtml, /setControlBusy\(busy,\s*retryLocked\s*=\s*busy\)/);
+  assert.match(matrixHtml, /retry\.disabled=retryBusy/);
+});
+

@@ -86,6 +86,17 @@ class SourceEvidenceTests(unittest.TestCase):
             ((1, "192.0.2.11"), (10, "198.51.100.11")),
         )
 
+    def test_accept_no_address_proxy_arp_columns_and_piped_std_local(self):
+        ip = (
+            IP.replace("Subnet Mask     Proxy ARP", "Subnet Mask     | Std Local")
+            .replace("Disabled   203.0.113.11    255.255.255.0   No", "Disabled   | No No")
+            .replace("Waiting DHCP         | DHCP/Bootp", "Waiting DHCP         | DHCP/Bootp No")
+        )
+        self.assertEqual(
+            parse_owned_ipv4(VLANS, ip, completed=True),
+            ((1, "192.0.2.11"), (10, "198.51.100.11")),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

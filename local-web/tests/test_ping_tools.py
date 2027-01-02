@@ -340,6 +340,34 @@ class PingOutputTests(unittest.TestCase):
         self.assertIsNone(self.parse("Invalid source IP address.").received)
         self.assertEqual(self.parse("Unexpected CLI output").status, "unknown")
 
+    def test_decimal_float_precision_unreachable_summary_and_single_unnumbered_reply(self):
+        decimal_replies = "\n".join(
+            f"198.51.100.10 is alive, iteration {i}, time = 0.1 ms" for i in (1, 2, 3)
+        )
+        result = self.parse(decimal_replies, 3)
+        self.assertEqual(
+            (result.status, result.rtt_min_ms, result.rtt_avg_ms, result.rtt_max_ms),
+            ("normal", 0.1, 0.1, 0.1),
+        )
+
+        self.assertEqual(self.parse("Destination host unreachable.").status, "unreachable")
+        unreachable_summary = (
+            "The destination address is unreachable.\n"
+            "3 packets transmitted, 0 packets received, 100% packet loss"
+        )
+        unreach = self.parse(unreachable_summary, 3)
+        self.assertEqual(
+            (unreach.status, unreach.sent, unreach.received, unreach.loss_pct),
+            ("unreachable", 3, 0, 100.0),
+        )
+
+        single_summary = (
+            "198.51.100.10 is alive, time = 2 ms\n"
+            "1 packets transmitted, 1 packets received, 0% packet loss"
+        )
+        single = self.parse(single_summary, 1)
+        self.assertEqual((single.status, single.rtt_avg_ms), ("normal", 2.0))
+
 
 if __name__ == "__main__":
     unittest.main()

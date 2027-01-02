@@ -74,19 +74,19 @@ internal static class DownloadLauncher
     {
         private const int MaximumTraceBytes = 64 * 1024;
         private const int MaximumSetupBytes = 4 * 1024 * 1024;
+        private readonly string directory;
         private readonly string tracePath;
         internal readonly string SetupPath;
 
         private DiagnosticLog(string directory)
         {
+            this.directory = directory;
             string suffix = DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'", CultureInfo.InvariantCulture) +
                 "-" + Guid.NewGuid().ToString("N") + ".log";
             tracePath = Path.Combine(directory, "download-launcher-" + suffix);
             SetupPath = Path.Combine(directory, "download-setup-" + suffix);
             using (var file = new FileStream(tracePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) { }
-            using (var file = new FileStream(SetupPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) { }
             Prune(directory, "download-launcher-");
-            Prune(directory, "download-setup-");
         }
 
         internal static DiagnosticLog Create(string dataDirectory)
@@ -139,7 +139,8 @@ internal static class DownloadLauncher
             try
             {
                 AppLauncher.EnsureNoReparsePoints(SetupPath);
-                using (var probe = new FileStream(SetupPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)) { }
+                using (var probe = new FileStream(SetupPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read)) { }
+                Prune(directory, "download-setup-");
                 return SetupPath;
             }
             catch
@@ -780,7 +781,7 @@ internal static class DownloadLauncher
         Trace("uninstall.process.start");
         using (Process process = Process.Start(new ProcessStartInfo(uninstaller) {
             Arguments = silent ? "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" : "/NORESTART",
-            WorkingDirectory = root, UseShellExecute = false
+            WorkingDirectory = Environment.SystemDirectory, UseShellExecute = false
         }))
         {
             if (process == null) throw new LauncherFailure(7, "설치 제거 프로그램을 시작할 수 없습니다.");
@@ -789,6 +790,9 @@ internal static class DownloadLauncher
             Trace("uninstall.process.exit=" + process.ExitCode.ToString(CultureInfo.InvariantCulture));
             if (process.ExitCode != 0) throw new LauncherFailure(7, "설치 제거를 완료하지 못했습니다. 종료 코드: " + process.ExitCode);
         }
+        Stopwatch cleanup = Stopwatch.StartNew();
+        while (Directory.Exists(root) && cleanup.Elapsed < TimeSpan.FromSeconds(5))
+            Thread.Sleep(100);
         return 0;
     }
 

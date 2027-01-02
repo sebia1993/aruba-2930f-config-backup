@@ -157,7 +157,11 @@
   }
   toggle.onclick=()=>{
     if (state.active) return change(false);
-    if (!interval.reportValidity()) return;
+    if (!interval.checkValidity()) {
+      setQueryExpanded(true);
+      interval.reportValidity();
+      return;
+    }
     const input=$('queryTargets'), targets=input.value;
     if (!targets.trim()) {
       setQueryExpanded(true);

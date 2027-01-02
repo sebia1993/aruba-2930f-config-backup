@@ -350,6 +350,22 @@ class TopologyGraphTests(unittest.TestCase):
         (edge,) = graph["edges"]
         self.assertEqual((edge["state"], edge["b"]["node"]), ("both", "192.0.2.3"))
 
+    def test_unmatched_self_claim_is_reported_as_conflict_issue_not_self_edge(self):
+        graph = build_graph(
+            [switch(1, iface("1", neighbor(1, "1", port_type="interface-alias"), port_id="1"))]
+        )
+        self.assertEqual(graph["edges"], [])
+        self.assertEqual(len(graph["issues"]), 1)
+
+    def test_two_ports_targeting_same_port_on_failed_switch_conflict(self):
+        graph = build_graph(
+            [
+                switch(1, iface("1", neighbor(2, "49")), iface("2", neighbor(2, "49"))),
+                switch(2, error="SSH 연결 실패"),
+            ]
+        )
+        self.assertEqual({edge["state"] for edge in graph["edges"]}, {"conflict"})
+
 
 if __name__ == "__main__":
     unittest.main()

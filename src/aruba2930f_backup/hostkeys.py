@@ -9,6 +9,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -172,7 +173,9 @@ class HostKeyStore:
                 )
             return tuple(approved)
 
-    def remove(self, endpoint: str | DeviceTarget) -> bool:
+    def remove(
+        self, endpoint: str | DeviceTarget, *, expected_fingerprint: str | None = None
+    ) -> bool:
         """Explicitly forget one endpoint so a newly probed key can be reviewed."""
 
         key = endpoint.endpoint if isinstance(endpoint, DeviceTarget) else endpoint.strip()
@@ -180,9 +183,32 @@ class HostKeyStore:
             endpoints = self._read_endpoints()
             if key not in endpoints:
                 return False
+            if (
+                expected_fingerprint is not None
+                and endpoints[key]["fingerprint"] != expected_fingerprint
+            ):
+                raise CollectionFailure(
+                    ErrorCode.HOST_KEY_CHANGED,
+                    "The stored fingerprint changed after review. Reload the approved key list.",
+                )
             del endpoints[key]
             self._write_endpoints(endpoints)
             return True
+
+    def remove_reviewed(self, selected: dict[str, str]) -> None:
+        """Apply an explicit multi-row removal only if every displayed pin still matches."""
+        with self._lock, host_key_transaction(self.path):
+            endpoints = self._read_endpoints()
+            if not selected or any(
+                endpoints.get(key, {}).get("fingerprint") != pin for key, pin in selected.items()
+            ):
+                raise CollectionFailure(
+                    ErrorCode.HOST_KEY_CHANGED,
+                    "저장된 지문이 바뀌었습니다. 목록을 다시 검토하세요.",
+                )
+            for key in selected:
+                del endpoints[key]
+            self._write_endpoints(endpoints)
 
     def _read_endpoints(self) -> dict[str, dict[str, Any]]:
         if not self.path.exists():
@@ -251,7 +277,7 @@ class HostKeyStore:
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            Path(temp_name).replace(self.path)
+            _replace_with_retry(Path(temp_name), self.path)
         except OSError as exc:
             raise CollectionFailure(
                 ErrorCode.HOST_KEY_REJECTED,
@@ -263,15 +289,28 @@ class HostKeyStore:
                     Path(temp_name).unlink(missing_ok=True)
 
 
+def _replace_with_retry(source: Path, target: Path, *, attempts: int = 5) -> None:
+    """Retry atomic file replacement briefly when Windows AV/readers lock the target."""
+    for attempt in range(attempts):
+        try:
+            source.replace(target)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
 class ParamikoHostKeyProbe:
     """Check a server key before auth; make one bounded legacy probe if required."""
 
     def probe(self, target: DeviceTarget, *, timeout: float = 15.0) -> HostKeyObservation:
         # Prefer stronger algorithms on every new host-key probe, including a
         # switch that previously required legacy compatibility in this session.
-        session_legacy_ssh.revoke(target)
+        # Clear an existing allowance only after a strict probe succeeds so
+        # concurrent workers targeting the same endpoint cannot race.
         try:
-            return self._probe_once(
+            observation = self._probe_once(
                 target,
                 timeout=timeout,
                 disabled_algorithms=disabled_sha1_rsa_algorithms(),
@@ -286,6 +325,9 @@ class ParamikoHostKeyProbe:
                 or not _is_legacy_host_key_mismatch(reason)
             ):
                 raise
+        else:
+            session_legacy_ssh.revoke(target)
+            return observation
 
         observation = self._probe_once(
             target,
@@ -337,9 +379,11 @@ class ParamikoHostKeyProbe:
             raise CollectionFailure(code, message, transient=transient) from exc
         finally:
             if transport is not None:
-                transport.close()
+                with suppress(Exception):
+                    transport.close()
             if connection is not None:
-                connection.close()
+                with suppress(Exception):
+                    connection.close()
 
 
 def _is_legacy_host_key_mismatch(exc: BaseException) -> bool:

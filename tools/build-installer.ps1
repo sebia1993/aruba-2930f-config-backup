@@ -5,7 +5,8 @@ param(
     [string]$PythonPath = 'python',
     [string]$ProductConfig,
     [string]$Compiler,
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$FixtureVersion
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$FixtureVersion,
+    [switch]$AllowDirty
 )
 
 Set-StrictMode -Version Latest
@@ -41,6 +42,11 @@ function Invoke-Checked {
 
 Push-Location $repo
 try {
+    $dirty = @(& git status --porcelain --untracked-files=no)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect git working tree status.' }
+    if ($dirty.Count -gt 0 -and !$AllowDirty) {
+        throw 'Tracked working tree has uncommitted changes; commit or stash before building an installer (or pass -AllowDirty for local drafts).'
+    }
     $payload = Join-Path $temp 'payload'
     $definitions = Join-Path $temp 'definitions'
     $prepare = @('tools/windows_product.py', 'prepare', '--zip', $archive,
@@ -89,6 +95,7 @@ try {
         artifact = $product.publicExe
         sha256 = $digest
         sourceCommit = $commit
+        sourceTreeDirty = ($dirty.Count -gt 0)
         portableSha256 = $checksum[0].ToLowerInvariant()
         fixtureBuild = [bool]$FixtureVersion
         fixtureDescription = $(if ($FixtureVersion) { 'Current source repackaged to exercise version transitions; not a historical release.' } else { $null })

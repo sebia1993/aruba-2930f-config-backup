@@ -32,6 +32,7 @@ from aruba2930f_backup.port_control import (
     PortAction,
     PortControlService,
     PortSnapshot,
+    PreMutationRejected,
     validate_interface,
 )
 from aruba2930f_backup.port_control_ssh import port_change_command
@@ -536,6 +537,13 @@ class Controls:
                     confirmation=approval.text,
                     cancel_event=cancel,
                 )
+            except PreMutationRejected, ValueError:
+                raise
+            except Exception as exc:
+                self.operations.unverified_controls.add((snapshot.target, snapshot.interface))
+                raise ControlOutcomeUnknown(
+                    "포트 제어 명령의 적용 결과를 확인하지 못했습니다. 해당 포트를 다시 조회하세요."
+                ) from exc
             finally:
                 self._forget_rows({(snapshot.target, snapshot.interface)})
             response = {
@@ -632,10 +640,12 @@ class Controls:
             )
         except Exception as exc:
             self._forget_rows({(target.target, target.interface) for target in chunk})
-            if batch.action.is_poe and writes_started:
+            if writes_started:
                 self.operations.unverified_controls.update(writes_started)
                 raise ControlOutcomeUnknown(
                     "전력 명령의 적용 결과를 확인하지 못했습니다. 해당 포트를 다시 조회하세요."
+                    if batch.action.is_poe
+                    else "포트 제어 명령의 적용 결과를 확인하지 못했습니다. 해당 포트를 다시 조회하세요."
                 ) from exc
             raise
         outcomes = {(r.target.target, r.target.interface): r.status.value for r in outcome.results}

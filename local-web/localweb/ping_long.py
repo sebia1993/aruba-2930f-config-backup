@@ -318,18 +318,18 @@ class LongPing:
         self.history = LongHistory(jobs.directory)
         self.run = None
 
-    def _check_disk(self, expected=0):
+    def _check_disk(self, expected=0, *, db=None):
         size = self.history.path.stat().st_size
         wal = self.history.path.with_suffix(self.history.path.suffix + "-wal")
         with suppress(FileNotFoundError):
             size += wal.stat().st_size
         limit = self.history.policy()["maxMb"] * 1024 * 1024
         if size + expected >= limit:
-            with self.history.connect() as db:
-                size = (
-                    db.execute("PRAGMA page_count").fetchone()[0]
-                    - db.execute("PRAGMA freelist_count").fetchone()[0]
-                ) * db.execute("PRAGMA page_size").fetchone()[0]
+            if db is not None:
+                size = self.history._used_bytes(db)
+            else:
+                with self.history.connect() as conn:
+                    size = self.history._used_bytes(conn)
         if (
             size + expected >= limit
             or shutil.disk_usage(self.jobs.directory).free < DISK_RESERVE + expected
@@ -393,8 +393,17 @@ class LongPing:
             credentials = self.jobs.operations.credentials
             if credentials is None:
                 raise PingAccountRequired()
-            self.history.prune(db, at=datetime.fromtimestamp(self.wall(), UTC))
-            self._check_disk(plan.total_pairs * settings["count"] * 512)
+            expected = plan.total_pairs * settings["count"] * 512
+            limit = self.history.policy()["maxMb"] * 1024 * 1024
+            if (
+                expected >= limit
+                or shutil.disk_usage(self.jobs.directory).free < DISK_RESERVE + expected
+            ):
+                raise ValueError(
+                    "Ping 기록 공간이 부족합니다. 데이터 폴더 여유 공간과 이력을 확인하세요."
+                )
+            self.history.prune(db, at=datetime.fromtimestamp(self.wall(), UTC), reserve=expected)
+            self._check_disk(expected, db=db)
             run = LongRun(key, plan, settings, self.clock(), self.wall(), credentials)
             db.execute(
                 """INSERT INTO ping_long_runs
@@ -528,6 +537,21 @@ class LongPing:
             self._storage_failed(run)
 
     def _storage_failed(self, run):
+        run.stop_state = "failed"
+        run.reason = "PING_HISTORY_WRITE_FAILED"
+        run.credentials = None
+        run.stop_event.set()
+        if run.slots:
+            run.state = "stopping"
+            with suppress(OSError, sqlite3.Error), self.history.connect() as db:
+                db.execute(
+                    "UPDATE ping_long_runs SET state='stopping',reason=? WHERE id=?",
+                    (run.reason, run.key),
+                )
+            return
+        self._finalize_storage_failed(run)
+
+    def _finalize_storage_failed(self, run):
         run.state, run.reason = "failed", "PING_HISTORY_WRITE_FAILED"
         run.finished, run.finished_clock, run.credentials = stamp(self.wall()), self.clock(), None
         run.stop_event.set()
@@ -816,8 +840,9 @@ class LongPing:
         if run.busy_since is not None:
             run.active_seconds += max(0, self.clock() - run.busy_since)
             run.busy_since = None
-        self.jobs.active = self.jobs.cancel_event = self.jobs.busy_workspace = None
-        self.jobs._next_manual()
+        if self.jobs.active == run.lease:
+            self.jobs.active = self.jobs.cancel_event = self.jobs.busy_workspace = None
+            self.jobs._next_manual()
 
     def _work(self, run, slot):
         result, error = None, ""
@@ -851,7 +876,10 @@ class LongPing:
             if run.slots or run.state in TERMINAL:
                 return
             if run.state == "stopping":
-                self._transition(run, run.stop_state, run.reason)
+                if run.reason == "PING_HISTORY_WRITE_FAILED":
+                    self._finalize_storage_failed(run)
+                else:
+                    self._transition(run, run.stop_state, run.reason)
             elif all(s.blocked or s.completed >= run.settings["count"] for s in run.series):
                 if any(s.blocked for s in run.series):
                     self._transition(run, "failed", "SERIES_INCOMPLETE")

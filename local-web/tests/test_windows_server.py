@@ -396,6 +396,52 @@ class InstalledServerTests(unittest.TestCase):
         self.assertNotIn("private-library-path", log + stderr.getvalue())
         self.assertFalse((self.data / "server-info.json").exists())
 
+    def test_lan_firewall_script_pattern_matches_installed_and_portable_launches(self):
+        import re
+
+        script = (Path(__file__).resolve().parents[1] / "Enable-LAN-Firewall.ps1").read_text(
+            encoding="utf-8"
+        )
+        match = re.search(
+            r"\$launchPattern\s*=\s*'([^']+)'\s*\+\s*\r?\n\s*\[regex\]::Escape\(\$server\)\s*\+\s*'([^']+)'\s*\+\s*\[regex\]::Escape\(\$server\)\s*\+\s*'([^']+)'",
+            script,
+        )
+        self.assertIsNotNone(match)
+        server_path = r"C:\Users\김운영\AppData\Local\Programs\Aruba2930FLocalWeb\server.py"
+        escaped = re.escape(server_path)
+        pattern = re.compile(match.group(1) + escaped + match.group(2) + escaped + match.group(3))
+        exe = r'"C:\Users\김운영\AppData\Local\Programs\Aruba2930FLocalWeb\runtime\pythonw.exe"'
+        self.assertIsNotNone(pattern.search(f'{exe} "-B" "-X" "utf8" "{server_path}" --no-browser'))
+        self.assertIsNotNone(pattern.search(f'{exe} -B -X utf8 "{server_path}"'))
+        self.assertIsNotNone(pattern.search(f'{exe} "{server_path}"'))
+        self.assertIsNone(pattern.search(f'{exe} -c "import os" "{server_path}"'))
+        self.assertIsNone(pattern.search(f'{exe} "-B" "-X" "utf8" "C:\\other\\server.py"'))
+
+    def test_servers_disable_reuseaddr_and_fallback_on_exclusive_bind_collision(self):
+        from localweb.sharing import LanListener
+
+        runtime = self.server
+        self.assertFalse(runtime.LocalServer.allow_reuse_address)
+        self.assertFalse(LanListener.allow_reuse_address)
+        with runtime.LocalServer(("127.0.0.1", 0), runtime.Handler) as first:
+            busy_port = first.server_port
+            with self.assertRaises(OSError):
+                runtime.LocalServer(("127.0.0.1", busy_port), runtime.Handler)
+            seen = []
+
+            def serve(host, **_):
+                seen.append(host.server_port)
+
+            with (
+                patch.object(runtime, "load_product", return_value=None),
+                patch.object(runtime.msvcrt, "locking"),
+                patch.object(runtime.LocalServer, "serve_forever", serve),
+            ):
+                runtime.start(self.data, busy_port, True)
+            self.assertEqual(len(seen), 1)
+            self.assertGreater(seen[0], 0)
+            self.assertNotEqual(seen[0], busy_port)
+
 
 if __name__ == "__main__":
     unittest.main()

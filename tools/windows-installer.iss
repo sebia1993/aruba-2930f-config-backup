@@ -264,9 +264,39 @@ begin
     Result := '더 높은 버전이 설치되어 있어 이전 버전으로 변경하지 않습니다. 최신 배포 EXE를 사용하세요.';
 end;
 
+function ExtractJsonStringField(Raw, Key: String; var Value: String): Boolean;
+var
+  Token: String;
+  I, N, Start: Integer;
+begin
+  Result := False;
+  Value := '';
+  Token := '"' + Key + '"';
+  I := Pos(Token, Raw);
+  if I = 0 then Exit;
+  I := I + Length(Token);
+  N := Length(Raw);
+  while (I <= N) and ((Raw[I] = ' ') or (Raw[I] = #9) or (Raw[I] = #13) or (Raw[I] = #10)) do
+    I := I + 1;
+  if (I > N) or (Raw[I] <> ':') then Exit;
+  I := I + 1;
+  while (I <= N) and ((Raw[I] = ' ') or (Raw[I] = #9) or (Raw[I] = #13) or (Raw[I] = #10)) do
+    I := I + 1;
+  if (I > N) or (Raw[I] <> '"') then Exit;
+  I := I + 1;
+  Start := I;
+  while (I <= N) and (Raw[I] <> '"') do begin
+    if (Raw[I] = '\') or (Raw[I] = #13) or (Raw[I] = #10) then Exit;
+    I := I + 1;
+  end;
+  if I > N then Exit;
+  Value := Copy(Raw, Start, I - Start);
+  Result := True;
+end;
+
 function VersionGate: String;
 var
-  Marker, Value: String;
+  Marker, Value, ManifestText: String;
   Raw: AnsiString;
   Known: Boolean;
   Existing, Bundled: Int64;
@@ -283,6 +313,19 @@ begin
         Exit;
       end;
       Result := CheckVersionValue(String(Raw), Known);
+      if Result <> '' then Exit;
+    end;
+  end;
+  Marker := ProgramRoot + '\install-manifest.json';
+  if FileExists(Marker) and LoadStringFromFile(Marker, Raw) then begin
+    ManifestText := String(Raw);
+    if ExtractJsonStringField(ManifestText, 'productId', Value) and
+      (CompareText(Value, '{#ProductId}') <> 0) then begin
+      Result := '다른 제품의 설치 파일입니다. 기존 파일을 보존했습니다.';
+      Exit;
+    end;
+    if ExtractJsonStringField(ManifestText, 'version', Value) then begin
+      Result := CheckVersionValue(Value, Known);
       if Result <> '' then Exit;
     end;
   end;
@@ -359,7 +402,7 @@ begin
     Exit;
   end;
   Directory := ExpandConstant('{localappdata}\{#DataSubdir}\data');
-  if HasReparseAncestor(Directory) then begin
+  if HasReparseAncestor(Directory) or HasReparseAncestor(Directory + '\instance.lock') then begin
     Result := '데이터 경로가 연결 폴더입니다. 설치를 중단했습니다.';
     Exit;
   end;
@@ -435,6 +478,8 @@ begin
   DataLock := InvalidHandle;
   MaintenanceLock := 0;
   Reason := AcquireMaintenanceLock;
+  if (Reason = '') and (HasReparseAncestor(ProgramRoot) or ProgramTreeHasLink(ProgramRoot)) then
+    Reason := '설치 경로가 연결 폴더입니다. 제거를 중단했습니다.';
   if Reason = '' then Reason := AcquireDataLock;
   Result := Reason = '';
   if not Result and not UninstallSilent then MsgBox(Reason, mbError, MB_OK);

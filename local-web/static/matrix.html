@@ -493,7 +493,7 @@ button,input,select{font:inherit}button{cursor:pointer}button:disabled{opacity:.
   let searchFrame = 0;
   const embedded=parent!==window && location.pathname==='/matrix' && new URLSearchParams(location.search).get('embedded')==='1';
   let checkedPorts=new Set(), excludedPorts=new Map(), selectablePorts=new Set();
-  let controlsBusy=false;
+  let controlsBusy=false, retryBusy=false;
   let failureReturn=null;
   function liveSelectionId() { return embedded && state.current?.liveId; }
   function publishSource() {
@@ -781,10 +781,10 @@ button,input,select{font:inherit}button{cursor:pointer}button:disabled{opacity:.
         copy.append(node('strong','실패 이유'),message);
         const retry=button('이 포트만 재조회','btn');
         retry.setAttribute('aria-describedby',message.id);
-        retry.disabled=controlsBusy;
+        retry.disabled=retryBusy;
         const liveId=liveSelectionId();
         retry.onclick=()=>{
-          if (!controlsBusy && liveId===liveSelectionId() && row===selectedActionRow()) {
+          if (!retryBusy && liveId===liveSelectionId() && row===selectedActionRow()) {
             parent.postMessage({type:'aruba-retry-failed-port',liveId,key:row.key},location.origin);
           }
         };
@@ -849,7 +849,7 @@ button,input,select{font:inherit}button{cursor:pointer}button:disabled{opacity:.
   function renderChecks() {
     const live=!!liveSelectionId();
     const retry=el('portReadFailure')?.querySelector('button');
-    if (retry) retry.disabled=controlsBusy;
+    if (retry) retry.disabled=retryBusy;
     if (!live) return;
     for (const [key,tile] of state.tileByKey) {
       tile.classList.toggle('for-action',checkedPorts.has(key));
@@ -1281,9 +1281,11 @@ button,input,select{font:inherit}button{cursor:pointer}button:disabled{opacity:.
       },
       batch:controlBatch,
       setControlSelection,
-      setControlBusy(busy) {
-        if (controlsBusy===busy) return;
+      setControlBusy(busy, retryLocked = busy) {
+        const nextRetry = !!retryLocked;
+        if (controlsBusy===busy && retryBusy===nextRetry) return;
         controlsBusy=busy;
+        retryBusy=nextRetry;
         renderChecks();
       },
       invalidateLive

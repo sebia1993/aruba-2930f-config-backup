@@ -589,25 +589,26 @@
     fullQuery.accepted=true;
     showStartingMatrix(items,fullQuery.text);
   }
-  async function recoverQuery() {
-    if (!fullQuery) return;
+  async function recoverQuery(force=false) {
+    if (!fullQuery && !force) return;
     let workspace;
     try { workspace=await api('/api/workspace'); } catch { /* An interrupted request may have replaced the live inventory. */ }
     if (!Array.isArray(workspace?.groups)) {
-      replaceQueryInventory([], '');
+      if (!force) replaceQueryInventory([], '');
       return;
     }
     const query=workspace.query;
     const items=stableGroups(workspace.groups);
     const same=matchesInventory(items);
     if (same && !query && !ui.rows.length && !ui.liveId) return;
-    if (same && ui.liveId && query && !fullQuery.accepted) {
-      receivePorts(query,true);
+    const authoritative=force && Array.isArray(query?.rows) ? new Set(query.rows.map(portKey)) : undefined;
+    if (same && query && (force || (ui.liveId && !fullQuery?.accepted))) {
+      receivePorts(query,true,authoritative);
       return;
     }
     const text=workspace.targetText ?? (same ? registeredText : items.length ? inventoryText(items) : '');
     replaceQueryInventory(items,text);
-    if (query) receivePorts(query);
+    if (query) receivePorts(query,false,authoritative);
   }
   function onJob(action,state,body,keepMatrix=false) {
     if (action==='ports.query' || action==='ports.refresh') {

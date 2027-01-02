@@ -28,25 +28,38 @@ def parse_lldp_batch(
     A port missing from the map was not listed. A summary can distinguish a silent
     port from a missing detail block. Never use the summary to populate identities.
     """
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    if not lines or lines[0].casefold() != _DETAIL.casefold():
+    raw_lines = [line.strip() for line in output.splitlines()]
+    first = next((i for i, line in enumerate(raw_lines) if line), None)
+    if first is None or raw_lines[first].casefold() != _DETAIL.casefold():
         return None
-    if len(lines) == 2 and _EMPTY.fullmatch(lines[1]):
+    non_empty = [line for line in raw_lines[first:] if line]
+    if len(non_empty) == 2 and _EMPTY.fullmatch(non_empty[1]):
         return dict.fromkeys(ports, ())
 
     known = set(ports)
     grouped: dict[str, list[str]] = {}
     current = None
-    for line in lines[1:]:
+    skip_block = False
+    for line in raw_lines[first + 1 :]:
+        if not line:
+            if current is not None:
+                current.append("")
+            continue
         if line.casefold() == _DETAIL.casefold():
             current = None
+            skip_block = False
         elif match := _PORT.fullmatch(line):
             port = _physical(match[1])
             if port not in known:
+                if port.casefold() == "oobm":
+                    current = None
+                    skip_block = True
+                    continue
                 return None
+            skip_block = False
             current = grouped.setdefault(port, [_DETAIL])
             current.append(f"Local Port : {port}")
-        elif re.fullmatch(r"[-=\s]+", line):
+        elif re.fullmatch(r"[-=\s]+", line) or skip_block:
             continue
         elif current is None or re.match(r"Local Port\b", line, re.I):
             return None
@@ -85,7 +98,11 @@ def parse_lldp_counts(summary: str, ports: Iterable[str]) -> dict[str, int] | No
     for line in lines[3:]:
         local, separator, data = line.partition("|")
         port = _physical(local.strip())
-        if not separator or port not in counts or not data.strip():
+        if not separator or not data.strip():
+            return None
+        if port not in counts:
+            if port.casefold() == "oobm":
+                continue
             return None
         counts[port] += 1
     return counts

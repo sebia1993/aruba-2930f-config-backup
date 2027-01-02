@@ -228,7 +228,16 @@ class PoEOnReadbackTests(unittest.TestCase):
     def test_unprivileged_prompt_or_denied_config_entry_never_sends_port_command(self):
         for prompt, expected_calls in (
             ("edge>", []),
-            ("Aruba 2930F Edge#", [call("configure terminal", "Aruba 2930F Edge(config)#")]),
+            (
+                "Aruba 2930F Edge#",
+                [
+                    call(
+                        "configure terminal",
+                        "Aruba 2930F Edge(config)#",
+                        echo_prompt="Aruba 2930F Edge#",
+                    )
+                ],
+            ),
         ):
             with self.subTest(prompt=prompt):
                 adapter = Mock(spec=PortControlSSHSession)
