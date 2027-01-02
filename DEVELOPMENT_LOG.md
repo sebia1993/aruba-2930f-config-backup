@@ -1,5 +1,10 @@
 # 개발 기록
 
+## 2027-01-02 22:09 KST · 로컬 웹 v1.41.2 정식 배포 준비
+
+- 감사 결함 일괄 수정 후보 `ea20adebcea06f877941b550b3f5fa0a5dc47306`의 [PR #145](https://github.com/sebia1993/aruba-2930f-config-backup/pull/145)에서 Windows Server CI([Run 52852669431](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/52852669431): `Windows single EXE installation and lifecycle` 12m24s, `Windows x64 validation and package` attempt 2 9m11s)와 CodeQL([Run 52852662291](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/52852662291)) 전체 통과를 확인했다.
+- 사용자 승인에 따라 로컬 웹 서버·페이로드 빌더·안내 문서·변경 기록을 `1.41.2`(`web-v1.41.2`)로 맞추고, 기존 `[web-release]` 정식 릴리스 게이트를 통해 `main` 병합 후 자동 검증·표준 사용자 설치 시험·GitHub Release 게시 및 자산 SHA-256 대조를 진행한다. Windows Server CI와 실제 Windows 11 사용자 PC·실장비 현장 검증은 구분해 기록한다.
+
 ## 2026-12-31 07:24 KST · 감사 후속 결함(중간·낮음) 추가 수정 (개발 브랜치)
 
 - 선행 커밋 `059a5e0`의 [PR #145](https://github.com/sebia1993/aruba-2930f-config-backup/pull/145) Windows Server CI([Run 52717142542](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/52717142542): `Windows x64 validation and package`, `Windows single EXE installation and lifecycle` 16단계)와 CodeQL([Run 52717136025](https://github.com/sebia1993/aruba-2930f-config-backup/actions/runs/52717136025)) 전체 통과를 확인한 뒤, 남은 감사 항목을 일괄 보완했다. 배포 버전과 정식 릴리스는 변경하지 않았다.
